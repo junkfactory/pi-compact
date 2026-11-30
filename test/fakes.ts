@@ -58,7 +58,7 @@ export type FakeCtxOptions = {
 
 export type FakeCustomCall = {
 	/** Render the picker component at a width, for asserting its visible lines. */
-	render: (width: number) => string[];
+	render: (width: number) => readonly string[];
 };
 
 export type FakeCtxState = {
@@ -128,7 +128,7 @@ export function fakeCtx(options: FakeCtxOptions = {}) {
 					theme: { fg(mode: string, text: string): string; bold(text: string): string },
 					keybindings: object,
 					done: (result: T | undefined) => void,
-				) => { render(width: number): string[]; invalidate(): void; handleInput(data: string): void },
+				) => { render(width: number): readonly string[]; invalidate(): void; handleInput(data: string): void },
 			): Promise<T | undefined> {
 				return new Promise<T | undefined>((resolve) => {
 					const done = (result: T | undefined) => resolve(result);
