@@ -206,12 +206,12 @@ export function summaryCardRenderer(entryRenderers: Map<string, EntryRenderer>):
 }
 
 /** Renders the card the way the TUI would and returns its visible lines. */
-export function renderCard(renderer: EntryRenderer, data: unknown): string[] {
+export function renderCard(renderer: EntryRenderer, data: unknown): readonly string[] {
 	const theme = { fg: (_role: string, text: string) => text } as never;
 	const entry = { type: "custom", customType: "pi-compact", data, id: "x", parentId: "", timestamp: "" };
 	const component = renderer(entry as never, { expanded: false } as never, theme);
 	if (!component) return [];
-	return (component as { render(width: number): string[] }).render(200);
+	return (component as { render(width: number): readonly string[] }).render(200);
 }
 
 export function appendEntries(state: { entries: Array<{ customType: string; data?: unknown }> }): Array<{ customType: string; data?: unknown }> {
