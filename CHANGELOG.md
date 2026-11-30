@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.1]
+
+- Use readonly render signatures in remaining test fakes
+- Upgrade pi-ai and pi-coding-agent to 1.7.0
+
+
 ## [0.3.0]
 
 - The `/pi-compact model` and `/pi-compact thinking` pickers gain type-to-filter fuzzy search: typing narrows the list by matching on the model spec or effort level, Enter picks from the filtered list, and the highlighted selection is retained across query refinements and zero-match gaps. PageUp/PageDown still page the list, Ctrl+S persists the filtered selection to settings, and Escape cancels.
