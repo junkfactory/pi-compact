@@ -41,6 +41,8 @@ export type FakeCtxOptions = {
 	thinkingLevel?: string;
 	/** Stub returned by `modelRegistry.find`; pass `undefined` to simulate an unknown model. */
 	model?: unknown;
+	/** Dynamic replacement for the static `model` stub, e.g. to make a spec resolvable only for part of a test. */
+	find?: (provider: string, modelId: string) => unknown;
 	complete?: FakeComplete;
 	/** Models surfaced by the command picker (maps to `ctx.scopedModels`). */
 	scopedModels?: Array<{ model: { provider: string; id: string } }>;
@@ -93,6 +95,42 @@ export function scriptComplete(steps: Array<FakeCompletion | Error>): FakeComple
 	};
 }
 
+/**
+ * Controllable fake: every `streamSimple().result()` call parks on a promise the
+ * test settles, so a background request can be observed while it is in flight.
+ */
+export type DeferredComplete = {
+	complete: FakeComplete;
+	/** Settle the oldest parked call with a completion. */
+	resolve(completion: FakeCompletion): void;
+	/** Settle the oldest parked call with an error (drives the retry path). */
+	reject(error: Error): void;
+	/** Parked calls not yet settled; 0 once every request has been fed. */
+	pendingCount(): number;
+};
+
+export function deferredComplete(): DeferredComplete {
+	const parked: Array<{ resolve: (value: FakeCompletion) => void; reject: (error: Error) => void }> = [];
+	const take = (what: string) => {
+		const next = parked.shift();
+		assert.ok(next, `deferredComplete.${what} with no parked call`);
+		return next;
+	};
+	return {
+		complete: () =>
+			new Promise<FakeCompletion>((resolve, reject) => {
+				parked.push({ resolve, reject });
+			}),
+		resolve(completion) {
+			take("resolve").resolve(completion);
+		},
+		reject(error) {
+			take("reject").reject(error);
+		},
+		pendingCount: () => parked.length,
+	};
+}
+
 /** Minimal ExtensionContext double: notifications recorder, model registry, no-op UI. */
 export function fakeCtx(options: FakeCtxOptions = {}) {
 	// `model` may be deliberately undefined (unknown-model case), so probe the key.
@@ -103,7 +141,7 @@ export function fakeCtx(options: FakeCtxOptions = {}) {
 	const modelRegistry = {
 		find(provider: string, modelId: string) {
 			state.findCalls.push({ provider, modelId });
-			return model;
+			return options.find ? options.find(provider, modelId) : model;
 		},
 		streamSimple(m: unknown, context: FakeChatContext, opts: FakeChatOptions) {
 			state.streamCalls.push({ model: m, context, options: opts });
@@ -237,6 +275,15 @@ export function sessionCompactHandler(
 	assert.ok(handler, "no session_compact handler registered");
 	return (event) => {
 		void handler(event, {} as ExtensionContext);
+	};
+}
+
+/** Drives the `session_shutdown` event pi emits when the session is torn down. */
+export function sessionShutdownHandler(handlers: Map<string, FakeHandler>): () => void {
+	const handler = handlers.get("session_shutdown");
+	assert.ok(handler, "no session_shutdown handler registered");
+	return () => {
+		void handler({ type: "session_shutdown" }, {} as ExtensionContext);
 	};
 }
 

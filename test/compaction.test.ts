@@ -13,11 +13,13 @@ import {
 	commandHandler,
 	compactEvent,
 	compactHandler,
+	deferredComplete,
 	fakeCtx,
 	fakePi,
 	renderCard,
 	scriptComplete,
 	sessionCompactHandler,
+	sessionShutdownHandler,
 	summaryCardRenderer,
 	type FakeCtxOptions,
 	type FakeCtxState,
@@ -37,6 +39,20 @@ function notifiedWith(state: FakeCtxState, pattern: RegExp): boolean {
 	return state.notifications.some((notification) => pattern.test(notification.message));
 }
 
+/** Lets queued microtasks (and the fake's resolved promises) run to completion. */
+async function flush(): Promise<void> {
+	await new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+/** A background request starts after an async prompt read; wait for its effects. */
+async function waitFor(check: () => boolean, what: string): Promise<void> {
+	for (let attempt = 0; attempt < 200; attempt++) {
+		if (check()) return;
+		await new Promise((resolve) => setTimeout(resolve, 5));
+	}
+	assert.fail(`timed out waiting for ${what}`);
+}
+
 function setup(
 	options: {
 		settings?: unknown;
@@ -47,7 +63,7 @@ function setup(
 	} = {}
 ) {
 	const { pi, handlers, state: piState } = fakePi({ settings: options.settings ?? CONFIGURED });
-	registerCompactionHook(pi, options.getRuntimeModel ?? (() => undefined), {
+	const reset = registerCompactionHook(pi, options.getRuntimeModel ?? (() => undefined), {
 		promptOverridePath: options.promptOverridePath ?? MISSING_OVERRIDE,
 		retryDelaysMs: [0, 0],
 		getRuntimeThinking: options.getRuntimeThinking,
@@ -56,6 +72,8 @@ function setup(
 	return {
 		handler: compactHandler(handlers),
 		sessionCompact: sessionCompactHandler(handlers),
+		sessionShutdown: sessionShutdownHandler(handlers),
+		reset,
 		ctx,
 		state,
 		entries: piState.entries as Array<{ customType: string; data?: unknown }>,
@@ -452,6 +470,237 @@ describe("session_before_compact handler", () => {
 		const call = state.streamCalls[0];
 		assert.equal(call.context.systemPrompt, SUMMARIZATION_SYSTEM_PROMPT);
 		assert.ok(call.context.messages[0].content[0].text.includes(SUMMARIZATION_PROMPT));
+	});
+});
+
+describe("background compaction dispatch", () => {
+	const THRESHOLD = { reason: "threshold" } as const;
+
+	it("cancels the first threshold trigger and starts the request in the background", async () => {
+		const deferred = deferredComplete();
+		const { handler, ctx, state } = setup({ ctx: { complete: deferred.complete } });
+		const event = compactEvent(THRESHOLD);
+
+		assert.deepEqual(await handler(event, ctx), { cancel: true });
+		await waitFor(() => state.streamCalls.length === 1, "background summary request");
+
+		// The request owns its signal; the trigger's signal dies with the turn.
+		assert.notEqual(state.streamCalls[0].options.signal, event.signal);
+		assert.equal(deferred.pendingCount(), 1);
+		// Nothing is confirmed until the summary lands next to pi's compaction block.
+		assert.ok(!notifiedWith(state, /summary via/));
+
+		// A second threshold trigger while it is in flight defers again, nothing new starts.
+		assert.deepEqual(await handler(compactEvent(THRESHOLD), ctx), { cancel: true });
+		assert.equal(state.streamCalls.length, 1);
+	});
+
+	it("lands the cached summary on the next threshold trigger with the original cut point", async () => {
+		const deferred = deferredComplete();
+		const { handler, ctx, state } = setup({ ctx: { complete: deferred.complete } });
+
+		assert.deepEqual(
+			await handler(compactEvent({ reason: "threshold", preparation: { firstKeptEntryId: "cut-1", tokensBefore: 41_000 } }), ctx),
+			{ cancel: true },
+		);
+		await waitFor(() => deferred.pendingCount() === 1, "background summary request");
+		deferred.resolve({ content: [{ type: "text", text: "BG" }], usage: { input: 5, output: 6 } });
+		await flush();
+
+		// Attribution is landing-time: resolving the request must not notify yet.
+		assert.ok(!notifiedWith(state, /summary via/));
+
+		const result = await handler(
+			compactEvent({ reason: "threshold", preparation: { firstKeptEntryId: "cut-2", tokensBefore: 60_000 } }),
+			ctx,
+		);
+
+		// The snapshot taken at trigger time is authoritative, not the later event's.
+		assert.deepEqual(result, {
+			compaction: { summary: "BG", firstKeptEntryId: "cut-1", tokensBefore: 41_000, usage: { input: 5, output: 6 } },
+		});
+		assert.equal(state.streamCalls.length, 1);
+		assert.ok(notifiedWith(state, /summary via prov\/mdl \(5 → 6 tokens\)/));
+	});
+
+	it("uses a ready summary for manual compaction", async () => {
+		const deferred = deferredComplete();
+		const { handler, ctx, state } = setup({ ctx: { complete: deferred.complete } });
+
+		await handler(compactEvent({ reason: "threshold", preparation: { firstKeptEntryId: "cut-1" } }), ctx);
+		await waitFor(() => deferred.pendingCount() === 1, "background summary request");
+		deferred.resolve({ content: [{ type: "text", text: "BG" }] });
+		await flush();
+
+		const result = await handler(compactEvent({ reason: "manual", preparation: { firstKeptEntryId: "later" } }), ctx);
+
+		assert.equal(result?.compaction?.summary, "BG");
+		assert.equal(result?.compaction?.firstKeptEntryId, "cut-1");
+		assert.equal(state.streamCalls.length, 1, "no second request for a cached summary");
+		assert.ok(notifiedWith(state, /summary via prov\/mdl/));
+	});
+
+	it("awaits an in-flight request for manual compaction", async () => {
+		const deferred = deferredComplete();
+		const { handler, ctx, state } = setup({ ctx: { complete: deferred.complete } });
+
+		await handler(compactEvent({ reason: "threshold", preparation: { firstKeptEntryId: "cut-1" } }), ctx);
+		await waitFor(() => deferred.pendingCount() === 1, "background summary request");
+
+		let settled = false;
+		const manual = handler(compactEvent({ reason: "manual" }), ctx).finally(() => {
+			settled = true;
+		});
+		await flush();
+		assert.equal(settled, false, "manual compaction must wait for the in-flight summary");
+
+		deferred.resolve({ content: [{ type: "text", text: "BG" }] });
+		const result = await manual;
+
+		assert.equal(result?.compaction?.summary, "BG");
+		assert.equal(result?.compaction?.firstKeptEntryId, "cut-1");
+		assert.equal(state.streamCalls.length, 1);
+	});
+
+	it("blocks overflow inline and never cancels", async () => {
+		const deferred = deferredComplete();
+		const { handler, ctx, state } = setup({ ctx: { complete: deferred.complete } });
+		const event = compactEvent({ reason: "overflow" });
+
+		const pending = handler(event, ctx);
+		await waitFor(() => deferred.pendingCount() === 1, "overflow summary request");
+		assert.equal(state.streamCalls[0].options.signal, event.signal);
+		deferred.resolve({ content: [{ type: "text", text: "OVERFLOW" }] });
+		const result = await pending;
+
+		assert.equal(result?.cancel, undefined);
+		assert.equal(result?.compaction?.summary, "OVERFLOW");
+		assert.equal(result?.compaction?.firstKeptEntryId, "e1");
+	});
+
+	it("uses a ready summary for overflow instead of cancelling", async () => {
+		const deferred = deferredComplete();
+		const { handler, ctx, state } = setup({ ctx: { complete: deferred.complete } });
+
+		await handler(compactEvent({ reason: "threshold", preparation: { firstKeptEntryId: "cut-1" } }), ctx);
+		await waitFor(() => deferred.pendingCount() === 1, "background summary request");
+		deferred.resolve({ content: [{ type: "text", text: "BG" }] });
+		await flush();
+
+		const result = await handler(compactEvent({ reason: "overflow", preparation: { firstKeptEntryId: "later" } }), ctx);
+
+		assert.equal(result?.cancel, undefined);
+		assert.equal(result?.compaction?.summary, "BG");
+		assert.equal(result?.compaction?.firstKeptEntryId, "cut-1");
+		assert.equal(state.streamCalls.length, 1);
+	});
+
+	it("clears state after a background failure so the next trigger falls back to pi's default", async () => {
+		const { handler, ctx, state } = setup({
+			ctx: {
+				complete: async () => {
+					throw new Error("boom");
+				},
+			},
+		});
+
+		assert.deepEqual(await handler(compactEvent({ reason: "threshold" }), ctx), { cancel: true });
+		await waitFor(() => notifiedWith(state, /compaction failed \(boom\)/), "background failure notice");
+
+		// The retry ladder ran in the background and reported exactly one warning.
+		assert.equal(state.streamCalls.length, 3);
+		assert.equal(state.notifications.length, 1);
+		assert.equal(state.notifications[0].level, "warning");
+
+		// Nothing is cached, so the next trigger runs inline and hands back to pi.
+		assert.equal(await handler(compactEvent({ reason: "manual" }), ctx), undefined);
+		assert.equal(state.streamCalls.length, 6);
+	});
+
+	it("aborts the in-flight request on session_shutdown", async () => {
+		const deferred = deferredComplete();
+		const { handler, ctx, state, sessionShutdown } = setup({ ctx: { complete: deferred.complete } });
+
+		assert.deepEqual(await handler(compactEvent({ reason: "threshold" }), ctx), { cancel: true });
+		await waitFor(() => deferred.pendingCount() === 1, "background summary request");
+		const signal = state.streamCalls[0].options.signal;
+		assert.equal(signal?.aborted, false);
+
+		sessionShutdown();
+
+		assert.equal(signal?.aborted, true);
+		// The cleared slot starts a fresh request; the aborted one cannot land.
+		assert.deepEqual(await handler(compactEvent({ reason: "threshold" }), ctx), { cancel: true });
+		await waitFor(() => state.streamCalls.length === 2, "second background summary request");
+		assert.equal(deferred.pendingCount(), 2);
+	});
+
+	it("clears state when pi-compact is turned off mid-flight", async () => {
+		let runtime: string | undefined;
+		const deferred = deferredComplete();
+		const { handler, ctx, state } = setup({
+			getRuntimeModel: () => runtime,
+			ctx: { complete: deferred.complete },
+		});
+
+		assert.deepEqual(await handler(compactEvent({ reason: "threshold" }), ctx), { cancel: true });
+		await waitFor(() => deferred.pendingCount() === 1, "background summary request");
+		const signal = state.streamCalls[0].options.signal;
+
+		runtime = "";
+		assert.equal(await handler(compactEvent({ reason: "manual" }), ctx), undefined);
+		assert.equal(signal?.aborted, true);
+
+		// A late result must not resurrect the cache while interception is off.
+		deferred.resolve({ content: [{ type: "text", text: "late" }] });
+		await flush();
+		assert.equal(await handler(compactEvent({ reason: "manual" }), ctx), undefined);
+		assert.equal(state.streamCalls.length, 1);
+	});
+
+	it("clears in-flight state when the model becomes unresolvable, so a stale cache never lands", async () => {
+		let runtime: string | undefined;
+		const deferred = deferredComplete();
+		const { handler, ctx, state } = setup({
+			getRuntimeModel: () => runtime,
+			ctx: { complete: deferred.complete, find: (provider) => (provider === "prov" ? { reasoning: false } : undefined) },
+		});
+
+		assert.deepEqual(
+			await handler(compactEvent({ reason: "threshold", preparation: { firstKeptEntryId: "cut-1" } }), ctx),
+			{ cancel: true },
+		);
+		await waitFor(() => deferred.pendingCount() === 1, "background summary request");
+
+		// A fallback to pi's default compaction may append an entry the snapshot
+		// does not cover; the in-flight request's stale cache must never land.
+		runtime = "bad/none";
+		assert.equal(await handler(compactEvent({ reason: "manual", preparation: { firstKeptEntryId: "cut-2" } }), ctx), undefined);
+		assert.ok(notifiedWith(state, /model "bad\/none" not found/));
+
+		deferred.resolve({ content: [{ type: "text", text: "late" }] });
+		await flush();
+		assert.equal(await handler(compactEvent({ reason: "manual", preparation: { firstKeptEntryId: "cut-3" } }), ctx), undefined);
+		assert.equal(state.streamCalls.length, 1, "the stale background result must not trigger anything");
+	});
+
+	it("aborts the in-flight request on the session_start reset", async () => {
+		const deferred = deferredComplete();
+		const { handler, ctx, state, reset } = setup({ ctx: { complete: deferred.complete } });
+
+		assert.deepEqual(await handler(compactEvent({ reason: "threshold" }), ctx), { cancel: true });
+		await waitFor(() => deferred.pendingCount() === 1, "background summary request");
+		const signal = state.streamCalls[0].options.signal;
+		assert.equal(signal?.aborted, false);
+
+		reset();
+
+		assert.equal(signal?.aborted, true);
+		// The late result must be dropped, not cached for the new session.
+		deferred.resolve({ content: [{ type: "text", text: "late" }] });
+		await flush();
+		assert.deepEqual(await handler(compactEvent({ reason: "threshold" }), ctx), { cancel: true });
+		await waitFor(() => state.streamCalls.length === 2, "fresh background request after reset");
 	});
 });
 

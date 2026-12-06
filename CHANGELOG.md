@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.0]
+
+- Threshold compaction now runs in the background: pi-compact defers pi's blocking compaction and starts the summarizer request asynchronously, so the prompt that tripped the threshold is never blocked.
+- The finished summary lands at the next compaction check, and entries appended while the request runs stay past the cut point and are kept verbatim — no context is lost, only (transiently) less compression. The `pi-compact: summary via ...` card now appears at landing time, next to pi's `[compaction]` block.
+- Further threshold triggers while a request is in flight defer again; if the context still overflows, pi's built-in blocking overflow recovery compacts as before.
+- Manual `/compact` and overflow recovery consume a ready summary instantly and await an in-flight one instead of starting a second request.
+- Session shutdown or replacement aborts the background request; a failed request clears the cache so the next trigger falls back to blocking compaction.
+
 ## [0.3.1]
 
 - Use readonly render signatures in remaining test fakes

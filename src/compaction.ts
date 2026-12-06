@@ -69,11 +69,56 @@ export interface SummaryCardData {
 /** Custom-entry type the transcript renderer picks up; see registerEntryRenderer. */
 export const SUMMARY_ENTRY_TYPE = "pi-compact";
 
+/** Everything one summarizer request needs; the caller resolves all of it. */
+interface SummaryRequest {
+	conversationText: string;
+	previousSummary?: string;
+	customInstructions?: string;
+	/** `"provider/modelId"` spec the request runs with; used for card attribution. */
+	spec: string;
+	model: ChatModel;
+	modelRegistry: ModelRegistry;
+	/** Resolved effort level; undefined or "off" omits the reasoning option. */
+	thinkingLevel: string | undefined;
+	/** Cut point snapshot: used verbatim as the compaction result. */
+	firstKeptEntryId: string;
+	tokensBefore: number;
+	/** Request signal; owns cancellation, not tied to the triggering event. */
+	signal: AbortSignal;
+	notify(message: string, level: "info" | "warning"): void;
+}
+
+/** A finished summary: the compaction pi will apply and the card describing it. */
+interface SummaryResult {
+	compaction: CompactionResult;
+	card: SummaryCardData;
+}
+
+/** A summary request running in the background; it owns its own cancellation. */
+interface PendingBackground {
+	/** Owned on purpose: `event.signal` dies with an unrelated turn. */
+	controller: AbortController;
+	/** Settles when the request finishes; never rejects. */
+	promise: Promise<void>;
+}
+
+/** Landing-time confirmation that a summary came from the configured model. */
+function summaryNotice(card: SummaryCardData): string {
+	const tokens = card.usage ? ` (${card.usage.input} → ${card.usage.output} tokens)` : "";
+	return `pi-compact: summary via ${card.model}${tokens}`;
+}
+
 /**
  * Registers the `session_before_compact` handler. It intercepts every compaction
  * path (manual, threshold, overflow). Any problem — no model configured, unknown
  * model, empty summary, provider error, abort — returns undefined so pi's default
  * compaction runs instead.
+ *
+ * Threshold compaction runs in the background: the first trigger cancels pi's
+ * compaction and starts the summarizer request, later triggers cancel again while
+ * it is in flight, and the finished summary lands at the next check. Manual and
+ * overflow compaction use a cached summary when one is ready, wait for an
+ * in-flight request when one is pending, and otherwise block as before.
  *
  * After a successful interception it stashes which model produced the summary
  * and, when `session_compact` confirms pi accepted the extension-provided entry,
@@ -82,6 +127,8 @@ export const SUMMARY_ENTRY_TYPE = "pi-compact";
  *
  * `getRuntimeModel` returns the session override: undefined follows settings,
  * "" disables interception, anything else is a "provider/modelId" spec.
+ *
+ * Returns a reset callback the caller invokes on `session_start`.
  */
 export function registerCompactionHook(
 	pi: ExtensionAPI,
@@ -91,9 +138,173 @@ export function registerCompactionHook(
 		retryDelaysMs?: number[];
 		getRuntimeThinking?: () => string | undefined;
 	},
-): void {
+): () => void {
 	const retryDelaysMs = opts?.retryDelaysMs ?? RETRY_DELAYS_MS;
 	let lastSummary: SummaryCardData | undefined;
+	/** Request in flight; the threshold path never awaits it. */
+	let pending: PendingBackground | undefined;
+	/** Finished summary waiting for the next compaction trigger to land. */
+	let ready: CompactionResult | undefined;
+
+	/**
+	 * Hands the cached summary to pi and reports it in the UI. The notification
+	 * sits here, at landing time, so it appears next to pi's compaction block.
+	 * Returns undefined when nothing is cached, so pi's default compaction runs.
+	 */
+	const landReady = (
+		notify: (message: string, level: "info" | "warning") => void,
+	): CompactionResult | undefined => {
+		const compaction = ready;
+		if (!compaction) return undefined;
+		ready = undefined;
+		if (lastSummary) notify(summaryNotice(lastSummary), "info");
+		return compaction;
+	};
+
+	/**
+	 * Starts one summary request in the background. The record owns its abort
+	 * controller (never `event.signal`, which an unrelated turn can abort) and a
+	 * promise that settles once the result is cached in `ready`, or once state is
+	 * cleared on failure/abort. The promise never rejects.
+	 */
+	const startBackground = (
+		input: Omit<SummaryRequest, "signal">,
+		notify: (message: string, level: "info" | "warning") => void,
+	): PendingBackground => {
+		const controller = new AbortController();
+		const request: SummaryRequest = { ...input, signal: controller.signal };
+		const promise = (async () => {
+			try {
+				const result = await runSummaryRequest(request);
+				// A cleared/superseded slot drops the late result on the floor.
+				if (!result || pending?.controller !== controller) return;
+				ready = result.compaction;
+				lastSummary = result.card;
+			} catch (error) {
+				if (pending?.controller !== controller) return;
+				ready = undefined;
+				lastSummary = undefined;
+				if (!controller.signal.aborted) {
+					const message = error instanceof Error ? error.message : String(error);
+					// Nothing compacts right now: the next trigger retries this request
+					// and only its own failure falls back to pi's default compaction.
+					// A throwing notify must not reject the never-rejects promise.
+					try {
+						notify(`pi-compact: background compaction failed (${message}); retrying at the next compaction check`, "warning");
+					} catch {
+						// Notifications are best-effort.
+					}
+				}
+			} finally {
+				if (pending?.controller === controller) pending = undefined;
+			}
+		})();
+		return { controller, promise };
+	};
+
+	/**
+	 * Runs one summarizer request and returns the compaction plus the card data
+	 * describing it. Returns undefined when the response cannot be used (abort,
+	 * tool call), and throws on real failures so the caller can notify and fall
+	 * back to pi's default compaction. Everything is passed in: the caller owns
+	 * the cut point, the model choice and the signal.
+	 */
+	const runSummaryRequest = async (input: SummaryRequest): Promise<SummaryResult | undefined> => {
+		const override = await loadPromptOverride(opts?.promptOverridePath);
+		if (override.warning) input.notify(override.warning, "warning");
+		const card: SummaryCardData = { model: input.spec, prompt: override.text ? "override" : "native" };
+
+		const messages = buildSummaryMessages({
+			conversationText: input.conversationText,
+			previousSummary: input.previousSummary,
+			customInstructions: input.customInstructions,
+			overridePrompt: override.text,
+		});
+
+		const chatModel = input.model;
+		// Summarizer effort defaults to high regardless of the session's
+		// chat thinking level: compaction runs unattended (threshold/
+		// overflow) and the task needs steady effort.
+		const options: ChatOptions = {
+			signal: input.signal,
+			cacheRetention: "none",
+			sessionId: uuidv7(),
+		};
+		if (chatModel.reasoning && input.thinkingLevel && input.thinkingLevel !== "off") {
+			options.reasoning = input.thinkingLevel as ChatOptions["reasoning"];
+		}
+		card.thinking = options.reasoning ?? "off";
+
+		const response = await withRetries(
+			async () => {
+				const message = await input.modelRegistry.streamSimple(input.model, messages, options).result();
+				// An aborted request is not a failure: fall back silently to pi's default compaction.
+				if (message.stopReason === "aborted") return undefined;
+				// Provider failures resolve as a message with stopReason "error"; rethrow so
+				// the retry path handles them and the real provider text is surfaced.
+				if (message.stopReason === "error") {
+					throw new Error(message.errorMessage || "provider error");
+				}
+				// A truncated summary must never become a checkpoint, and retrying cannot help.
+				if (message.stopReason === "length") {
+					const truncated: RetryableError = new Error("summary output truncated (stopReason length)");
+					truncated.nonRetryable = true;
+					throw truncated;
+				}
+				// A resolved "stop" response whose text channel is empty (e.g. a
+				// reasoning-only model that emitted everything into the thinking block
+				// and no text tokens) is usually transient: throw so withRetries runs
+				// the request again. A tool-call-only response is left for the
+				// dedicated tool-call check below, which warns more precisely.
+				const emptySummary = !message.content.some((block) => block.type === "toolCall") &&
+					message.content
+						.filter((block) => block.type === "text")
+						.map((block) => block.text)
+						.join("")
+						.trim() === "";
+				if (emptySummary) {
+					throw new Error("empty summary");
+				}
+				return message;
+			},
+			input.signal,
+			retryDelaysMs,
+		);
+		if (!response) return undefined;
+
+		// Mirror pi's native behavior: a summary that tries to call tools is a failure.
+		if (response.content.some((block) => block.type === "toolCall")) {
+			input.notify("pi-compact: summary request attempted a tool call, using default compaction", "warning");
+			return undefined;
+		}
+
+		// The retry loop guarantees non-empty text: a text-less "stop" response
+		// throws "empty summary" inside the retry closure, so every response that
+		// reaches here carries at least one non-whitespace text block.
+		const summary = response.content
+			.filter((content) => content.type === "text")
+			.map((content) => content.text)
+			.join("\n");
+
+		const compaction: CompactionResult = {
+			summary,
+			firstKeptEntryId: input.firstKeptEntryId,
+			tokensBefore: input.tokensBefore,
+		};
+		if (response.usage) {
+			compaction.usage = response.usage;
+			card.usage = { input: response.usage.input, output: response.usage.output };
+		}
+
+		return { compaction, card };
+	};
+
+	// Session teardown aborts the owned request so it cannot outlive the session.
+	pi.on("session_shutdown", () => {
+		pending?.controller.abort();
+		pending = undefined;
+		ready = undefined;
+	});
 
 	pi.on("session_compact", (event) => {
 		// Only claim compactions pi actually took from us; a stale stash from a
@@ -108,138 +319,97 @@ export function registerCompactionHook(
 
 		// Warn about invalid settings before any early return, so a bad
 		// `compaction.model` is reported even when nothing is intercepted.
-		if (ctx.hasUI) {
-			for (const warning of warnings) ctx.ui.notify(warning, "warning");
-		}
+		const notify = (message: string, level: "info" | "warning") => {
+			if (ctx.hasUI) ctx.ui.notify(message, level);
+		};
+		for (const warning of warnings) notify(warning, "warning");
 
 		const spec = runtime === "" ? undefined : runtime || config.model;
-		if (spec === undefined) return undefined;
-		lastSummary = undefined;
-
-		const model = resolveModel(spec, ctx.modelRegistry);
-		if (!model) {
-			if (ctx.hasUI) ctx.ui.notify(`pi-compact: model "${spec}" not found, using default compaction`, "warning");
+		if (spec === undefined) {
+			// pi-compact off or not configured: nothing may stay in flight or cached.
+			pending?.controller.abort();
+			pending = undefined;
+			ready = undefined;
+			lastSummary = undefined;
 			return undefined;
 		}
+
+		// A finished summary is a complete artifact: land it for any trigger reason.
+		const cached = landReady(notify);
+		if (cached) return { compaction: cached };
+
 		lastSummary = undefined;
+		const model = resolveModel(spec, ctx.modelRegistry);
+		if (!model) {
+			// A fallback to pi's default compaction may append an entry the in-flight
+			// request's snapshot does not cover; its stale cache must never land.
+			pending?.controller.abort();
+			pending = undefined;
+			ready = undefined;
+			notify(`pi-compact: model "${spec}" not found, using default compaction`, "warning");
+			return undefined;
+		}
 
 		try {
-			const conversationText = serializeConversation(
-				convertToLlm([...event.preparation.messagesToSummarize, ...event.preparation.turnPrefixMessages]),
-			);
-
-			const override = await loadPromptOverride(opts?.promptOverridePath);
-			if (override.warning && ctx.hasUI) ctx.ui.notify(override.warning, "warning");
-			lastSummary = { model: spec, prompt: override.text ? "override" : "native" };
-
-			const messages = buildSummaryMessages({
-				conversationText,
-				previousSummary: event.preparation.previousSummary,
-				customInstructions: event.customInstructions,
-				overridePrompt: override.text,
-			});
-
-			const chatModel = model as ChatModel;
-			// Summarizer effort defaults to high regardless of the session's
-			// chat thinking level: compaction runs unattended (threshold/
-			// overflow) and the task needs steady effort. A session override
-			// (via /pi-compact thinking) wins; "" means off for the session.
-			// "auto" explicitly opts into following the session's level.
+			// A session override (via /pi-compact thinking) wins; "" means off for
+			// the session, "auto" follows the session's level.
 			const configured = config.thinking ?? "high";
 			const sessionThinking = opts?.getRuntimeThinking?.();
 			const resolved = sessionThinking === "" ? "off" : (sessionThinking ?? configured);
 			const thinkingLevel = resolved === "auto" ? ctx.thinkingLevel : resolved;
-			const options: ChatOptions = {
-				signal: event.signal,
-				cacheRetention: "none",
-				sessionId: uuidv7(),
-			};
-			if (chatModel.reasoning && thinkingLevel && thinkingLevel !== "off") {
-				options.reasoning = thinkingLevel as ChatOptions["reasoning"];
-			}
-			if (lastSummary) lastSummary.thinking = options.reasoning ?? "off";
 
-			const response = await withRetries(
-				async () => {
-					const message = await ctx.modelRegistry.streamSimple(chatModel, messages, options).result();
-					// An aborted request is not a failure: fall back silently to pi's default compaction.
-					if (message.stopReason === "aborted") return undefined;
-					// Provider failures resolve as a message with stopReason "error"; rethrow so
-					// the retry path handles them and the real provider text is surfaced.
-					if (message.stopReason === "error") {
-						throw new Error(message.errorMessage || "provider error");
-					}
-					// A truncated summary must never become a checkpoint, and retrying cannot help.
-					if (message.stopReason === "length") {
-						const truncated: RetryableError = new Error("summary output truncated (stopReason length)");
-						truncated.nonRetryable = true;
-						throw truncated;
-					}
-					// A resolved "stop" response whose text channel is empty (e.g. a
-					// reasoning-only model that emitted everything into the thinking block
-					// and no text tokens) is usually transient: throw so withRetries runs
-					// the request again. A tool-call-only response is left for the
-					// dedicated tool-call check below, which warns more precisely.
-					const emptySummary = !message.content.some((block) => block.type === "toolCall") &&
-						message.content
-							.filter((block) => block.type === "text")
-							.map((block) => block.text)
-							.join("")
-							.trim() === "";
-					if (emptySummary) {
-						throw new Error("empty summary");
-					}
-					return message;
-				},
-				event.signal,
-				retryDelaysMs,
-			);
-			if (!response) {
-				lastSummary = undefined;
-				return undefined;
+			if (pending) {
+				// Threshold: defer again; the prompt runs on the over-threshold
+				// context, whose reserve headroom covers another turn.
+				if (event.reason === "threshold") return { cancel: true };
+				// Manual/overflow: wait for the in-flight summary, then land it.
+				await pending.promise;
+				const awaited = landReady(notify);
+				return awaited ? { compaction: awaited } : undefined;
 			}
 
-			// Mirror pi's native behavior: a summary that tries to call tools is a failure.
-			if (response.content.some((block) => block.type === "toolCall")) {
-				if (ctx.hasUI) {
-					ctx.ui.notify("pi-compact: summary request attempted a tool call, using default compaction", "warning");
-				}
-				return undefined;
-			}
-
-			// The retry loop guarantees non-empty text: a text-less "stop" response
-			// throws "empty summary" inside the retry closure, so every response that
-			// reaches here carries at least one non-whitespace text block.
-			const summary = response.content
-				.filter((content) => content.type === "text")
-				.map((content) => content.text)
-				.join("\n");
-
-			const compaction: CompactionResult = {
-				summary,
+			const request: SummaryRequest = {
+				conversationText: serializeConversation(
+					convertToLlm([...event.preparation.messagesToSummarize, ...event.preparation.turnPrefixMessages]),
+				),
+				previousSummary: event.preparation.previousSummary,
+				customInstructions: event.customInstructions,
+				spec,
+				model: model as ChatModel,
+				modelRegistry: ctx.modelRegistry,
+				thinkingLevel,
 				firstKeptEntryId: event.preparation.firstKeptEntryId,
 				tokensBefore: event.preparation.tokensBefore,
+				signal: event.signal,
+				notify,
 			};
-			if (response.usage) {
-				compaction.usage = response.usage;
-				lastSummary = { ...lastSummary, usage: { input: response.usage.input, output: response.usage.output } };
+
+			if (event.reason === "threshold") {
+				// Start the summary in the background and cancel this trigger: the
+				// loop proceeds and the result lands at a later compaction check.
+				pending = startBackground(request, notify);
+				return { cancel: true };
 			}
 
-			// Immediate confirmation that this compaction ran through the configured
-			// model (visible in RPC clients; the durable card covers the transcript).
-			if (ctx.hasUI) {
-				const tokens = response.usage ? ` (${response.usage.input} → ${response.usage.output} tokens)` : "";
-				ctx.ui.notify(`pi-compact: summary via ${spec}${tokens}`, "info");
-			}
-
-			return { compaction };
+			const result = await runSummaryRequest(request);
+			lastSummary = result?.card;
+			if (result) notify(summaryNotice(result.card), "info");
+			return result ? { compaction: result.compaction } : undefined;
 		} catch (error) {
 			lastSummary = undefined;
-			if (!event.signal.aborted && ctx.hasUI) {
+			if (!event.signal.aborted) {
 				const message = error instanceof Error ? error.message : String(error);
-				ctx.ui.notify(`pi-compact: compaction failed (${message}), using default compaction`, "warning");
+				notify(`pi-compact: compaction failed (${message}), using default compaction`, "warning");
 			}
 			return undefined;
 		}
 	});
+
+	// New sessions must not inherit this session's cached or in-flight summary;
+	// the identity guard in `startBackground` drops any late result.
+	return () => {
+		pending?.controller.abort();
+		pending = undefined;
+		ready = undefined;
+	};
 }

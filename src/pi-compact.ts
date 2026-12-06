@@ -63,15 +63,16 @@ export default function (
 	const promptPath = opts?.promptOverridePath ?? PROMPT_OVERRIDE_PATH;
 	const agentDir = opts?.agentDir ?? getAgentDir();
 
-	pi.on("session_start", () => {
-		runtimeModel = undefined;
-		runtimeThinking = undefined;
-	});
-
-	registerCompactionHook(pi, () => runtimeModel, {
+	const resetCompactionState = registerCompactionHook(pi, () => runtimeModel, {
 		promptOverridePath: promptPath,
 		retryDelaysMs: opts?.retryDelaysMs,
 		getRuntimeThinking: () => runtimeThinking,
+	});
+
+	pi.on("session_start", () => {
+		runtimeModel = undefined;
+		runtimeThinking = undefined;
+		resetCompactionState();
 	});
 
 	pi.registerEntryRenderer(SUMMARY_ENTRY_TYPE, summaryCardRenderer);
