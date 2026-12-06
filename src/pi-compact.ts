@@ -2,12 +2,20 @@ import type { EntryRenderer, ExtensionAPI } from "@earendil-works/pi-coding-agen
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Text, type SelectItem } from "@earendil-works/pi-tui";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { registerCompactionHook, resolveModel, SUMMARY_ENTRY_TYPE, type SummaryCardData } from "./compaction.js";
 import { pickModel } from "./picker.js";
 import { loadPromptOverride, PROMPT_OVERRIDE_PATH } from "./prompt.js";
 import { readConfig, THINKING_LEVELS } from "./settings.js";
-import { savePermanentSetting } from "./settings-write.js";
+import { saveCompactionModelOverride, savePermanentSetting } from "./settings-write.js";
+import {
+	buildThresholdItems,
+	computeReserveTokens,
+	parseThresholdArg,
+	RESET_ITEM,
+	resolveCurrentReserveTokens,
+	THRESHOLD_PRESETS,
+} from "./threshold.js";
 
 type NotifyLevel = "info" | "warning" | "error";
 
@@ -85,6 +93,7 @@ export default function (
 			const items = [
 				{ value: "model", label: "model", description: "pick the compaction model" },
 				{ value: "thinking", label: "thinking", description: "pick the summarizer thinking effort" },
+				{ value: "threshold", label: "threshold", description: "pick the auto-compaction trigger point (% of context window)" },
 				{ value: "prompt", label: "prompt", description: "edit the prompt override" },
 				{ value: "prompt reset", label: "prompt reset", description: "remove the override, back to native" },
 				{ value: "off", label: "off", description: "use pi's default compaction" },
@@ -281,6 +290,117 @@ export default function (
 			if (trimmed === "off") {
 				runtimeModel = "";
 				say("pi-compact disabled for this session (default compaction)", "info");
+				return;
+			}
+
+			if (trimmed === "threshold" || /^threshold\s/.test(trimmed)) {
+				const usage = "pi-compact: usage — /pi-compact threshold [1-99 | reset]";
+				const arg = trimmed.slice("threshold".length).trim();
+				const parsed = parseThresholdArg(arg);
+				if (arg !== "" && parsed === undefined) {
+					say(usage, "warning");
+					return;
+				}
+
+				// pi's trigger is absolute tokens, so the percentage is derived from the
+				// session model's window and the reserveTokens pi would use today.
+				const model = ctx.model;
+				const current =
+					model && model.contextWindow > 0
+						? {
+								key: `${model.provider}/${model.id}`,
+								window: model.contextWindow,
+								...resolveCurrentReserveTokens(
+									pi.getSettings()?.compaction,
+									`${model.provider}/${model.id}`,
+								),
+							}
+						: undefined;
+				const percent = current ? Math.max(0, Math.round((1 - current.tokens / current.window) * 100)) : undefined;
+				// A missing model and one without a usable window are different mistakes.
+				const missing = model ? "model has no context window metadata" : "no model selected";
+
+				if (!ctx.hasUI) {
+					say(
+						[
+							current
+								? `pi-compact threshold: ${current.key} triggers at ~${percent}% (${current.source}: ${current.tokens} reserve tokens of ${current.window})`
+								: `pi-compact threshold: ${missing}`,
+							...(parsed !== undefined
+								? ["pi-compact threshold: the requested choice is not applied without a UI"]
+								: []),
+							usage,
+						].join("\n"),
+						"info",
+					);
+					return;
+				}
+
+				if (!current) {
+					say(`pi-compact: ${missing}`, "error");
+					return;
+				}
+
+				// Enter previews, Ctrl+S persists; pi exposes no runtime settings write.
+				// Marking is only meaningful when the current tokens come from an override.
+				const items = buildThresholdItems(current.source === "model override" ? current.tokens : undefined, current.window);
+				// A non-preset argument still gets its own entry so the preselect can land on
+				// it, inserted in descending order before the reset item.
+				if (typeof parsed === "number" && !THRESHOLD_PRESETS.some((preset) => preset === parsed)) {
+					const active =
+						current.source === "model override" && computeReserveTokens(current.window, parsed) === current.tokens;
+					const label = active ? `${parsed}% (active)` : `${parsed}% (requested)`;
+					const index = items.findIndex((item) => item.value !== RESET_ITEM && Number(item.value) < parsed);
+					items.splice(index === -1 ? items.length - 1 : index, 0, { value: String(parsed), label });
+				}
+				const preselect = parsed === undefined ? undefined : parsed === RESET_ITEM ? RESET_ITEM : String(parsed);
+				const choice = await pickModel(
+					ctx,
+					items,
+					`pi-compact threshold — ${current.key}: currently triggers at ~${percent}% (${current.source})`,
+					preselect,
+				);
+				if (choice === undefined) return;
+
+				if (!choice.permanent) {
+					if (choice.spec === RESET_ITEM) {
+						say(
+							current.source === "model override"
+								? `pi-compact threshold: reset would delete compaction.modelOverrides["${current.key}"].reserveTokens — Ctrl+S to save`
+								: `pi-compact threshold: nothing to reset — compaction.modelOverrides["${current.key}"].reserveTokens was not set — Ctrl+S to save`,
+							"info",
+						);
+						return;
+					}
+					const tokens = computeReserveTokens(current.window, Number(choice.spec));
+					say(
+						`pi-compact threshold: ${choice.spec}% would set compaction.modelOverrides["${current.key}"].reserveTokens = ${tokens} (triggers at ~${choice.spec}% of ${current.window}) — Ctrl+S to save`,
+						"info",
+					);
+					return;
+				}
+
+				const reset = choice.spec === RESET_ITEM;
+				const tokens = reset ? undefined : computeReserveTokens(current.window, Number(choice.spec));
+				const result = saveCompactionModelOverride(agentDir, current.key, tokens);
+				if (!result.ok) {
+					say(`pi-compact: ${result.error}`, "error");
+					return;
+				}
+				if (!result.wrote) {
+					say(
+						`pi-compact threshold: nothing to reset — compaction.modelOverrides["${current.key}"].reserveTokens was not set`,
+						"info",
+					);
+					return;
+				}
+				const savedNote = ` — saved to ${join(agentDir, "settings.json")}; takes effect after /reload or a new session`;
+				say(
+					reset
+						? `pi-compact threshold: reset compaction.modelOverrides["${current.key}"]${savedNote}`
+						: `pi-compact threshold: compaction.modelOverrides["${current.key}"].reserveTokens = ${tokens}${savedNote}`,
+					"info",
+				);
 				return;
 			}
 

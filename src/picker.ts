@@ -27,11 +27,14 @@ export function filterItems(items: SelectItem[], query: string): SelectItem[] {
  * (plain `ctx.ui.select` cannot bind extra keys). Typing filters the list
  * fuzzily (pi core's thinking-selector pattern). Enter accepts for the
  * session, Ctrl+S persists the selection to settings, Escape cancels.
+ * `preselect` starts the highlight on that item and keeps it across filters
+ * (a value matching no item falls back to the first item).
  */
 export function pickModel(
 	ctx: ExtensionCommandContext,
 	items: SelectItem[],
 	title: string,
+	preselect?: string,
 ): Promise<PickResult | undefined> {
 	return ctx.ui.custom<PickResult | undefined>((tui, theme, _keybindings, done) => {
 		const selectListTheme = {
@@ -64,15 +67,15 @@ export function pickModel(
 		search.focused = true;
 		container.addChild(search);
 
-		let selectList = buildList(items);
+		let selectList = buildList(items, preselect);
 		const listIndex = container.children.length;
 		container.addChild(selectList);
 		container.addChild(new Text(theme.fg("dim", "type to filter · ↑/↓ move · enter = session · ctrl+s = permanent · esc cancel")));
 
 		// Last selection visible in a non-empty list. Carried forward so retention
-		// survives a zero-match gap; without navigation this is the implicit index-0
-		// item, which is retained too (pi core's thinking-selector behavior).
-		let selectedValue: string | undefined;
+		// survives a zero-match gap; without navigation the first build's selection
+		// (the preselect, else index 0) is retained too (pi core's behavior).
+		let selectedValue: string | undefined = preselect;
 
 		const applyFilter = (query: string) => {
 			const current = selectList.getSelectedItem()?.value;

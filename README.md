@@ -45,6 +45,24 @@ only overrides **who summarizes**; it never re-implements cut-point
 selection or token budgeting. With `compaction.model` unset, pi-compact stays
 completely out of the way and pi's default compaction is used.
 
+pi's auto-compaction trigger is an absolute token count, but
+`/pi-compact threshold` expresses it as a percentage of the session model's
+context window and converts:
+
+```
+reserveTokens = (1 − pct/100) × contextWindow
+```
+
+A permanent choice writes that number to
+`compaction.modelOverrides["<provider>/<id>"].reserveTokens` in
+`~/.pi/agent/settings.json`, which takes precedence over the global
+`compaction.reserveTokens`. The percentage counts context **used**, not context
+left free: a threshold of `25` makes pi's auto-compaction fire once the
+session's context reaches 25% of the window — about 250k tokens on a
+1M-window model like `glm-5.3-flash`. In practice the trigger lands near, not
+exactly at, the chosen percentage: pi compares against estimated context
+tokens.
+
 Editors validating against pi's settings `$schema` may flag the
 extension-added `compaction.model` field as unknown. This is cosmetic — pi
 preserves the field.
@@ -60,16 +78,25 @@ persist the choice to settings:
 | `/pi-compact prompt` | Open the prompt-override file in pi's built-in editor (Ctrl+G inside it opens your external `$EDITOR`). Missing files are prefilled with a starter template; submit saves (creating directories as needed), Esc leaves the file untouched. A saved blank override is ignored with a warning — the native prompt runs. |
 | `/pi-compact prompt reset` | Delete the prompt-override file; the native prompt runs from the next compaction. This is the clean way to revert. |
 | `/pi-compact <provider/model>` | Override the compaction model for this session. The model is validated against the model registry. |
+| `/pi-compact threshold [pct \| reset]` | Pick the point where pi's auto-compaction triggers, as a percentage of the session model's context window (presets `90`, `75`, `40`, `25`, plus `reset`); passing a percentage or `reset` (e.g. `/pi-compact threshold 40`) preselects it in the picker. The active preset is marked when the current `reserveTokens` comes from a per-model override, and the title shows the current trigger with its source. Enter previews the tokens that would be reserved; **Ctrl+S** writes them to `compaction.modelOverrides["<provider>/<id>"].reserveTokens` in the global settings (`reset` removes the saved `reserveTokens`, keeping other keys in the entry and dropping the entry when nothing else is left in it). A reset with nothing saved for the model says so and writes nothing. The saved value takes effect after `/reload` or a new session. Without a TUI it prints the current trigger as text. |
 | `/pi-compact off` | Disable interception for this session; pi's default compaction runs. |
 
-In the picker, **Enter** applies the selection for the session only, **Ctrl+S**
-saves it to `compaction.model` in the global `~/.pi/agent/settings.json`
-(Enter-style: applies immediately for the current session too, and survives
-restarts; Ctrl+S on `off` removes `compaction.model` from settings). A session
-override is reset on session start.
+In the `model` and `thinking` pickers, **Enter** applies the selection for the
+session only, **Ctrl+S** saves it to `compaction.model` / `compaction.thinking`
+in the global `~/.pi/agent/settings.json` (Enter-style: applies immediately for
+the current session too, and survives restarts; Ctrl+S on `off` removes
+`compaction.model` from settings). A session override is reset on session start.
+
+The `threshold` picker is the exception: **Enter** only previews the token
+value (and says there is nothing to reset when no override is saved), and
+**Ctrl+S** writes the setting, which takes effect after `/reload` or
+a new session. A project `.pi/settings.json` `compaction` override for the same
+model key takes precedence over the global settings file, so a Ctrl+S save can
+be shadowed there.
 
 `model`, `prompt`, `prompt reset`, and `off` autocomplete as command arguments. Settings edits
-made by hand require `/reload`; saves made via Ctrl+S apply instantly.
+made by hand require `/reload`; Ctrl+S saves in the `model` and `thinking`
+pickers apply instantly.
 
 ## Prompt override
 

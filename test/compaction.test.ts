@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,7 +7,7 @@ import { describe, it } from "node:test";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { registerCompactionHook } from "../src/compaction.js";
 import defaultExtension from "../src/pi-compact.js";
-import { savePermanentSetting } from "../src/settings-write.js";
+import { saveCompactionModelOverride, savePermanentSetting } from "../src/settings-write.js";
 import { SUMMARIZATION_PROMPT, SUMMARIZATION_SYSTEM_PROMPT } from "../src/prompt.js";
 import {
 	commandHandler,
@@ -26,6 +26,8 @@ import {
 } from "./fakes.js";
 
 const CONFIGURED = { compaction: { model: "prov/mdl" } };
+/** Session model for the threshold tests (pi's 128k registry default window). */
+const THRESHOLD_MODEL = { provider: "prov", id: "mdl", contextWindow: 128000 };
 /** Never exists, so tests never read a real ~/.pi/agent/extensions/pi-compact.md. */
 const MISSING_OVERRIDE = join(tmpdir(), `pi-compact-missing-${process.pid}`, "pi-compact.md");
 /** Scratch path for `/pi-compact prompt` save tests; tests clear it before use. */
@@ -1281,7 +1283,7 @@ describe("/pi-compact command", () => {
 
 		assert.deepEqual(
 			completions?.map((item) => item.value),
-			["model", "thinking", "prompt", "prompt reset", "off"],
+			["model", "thinking", "threshold", "prompt", "prompt reset", "off"],
 		);
 		// No match yields no completions.
 		assert.equal(commands.get("pi-compact")?.getArgumentCompletions?.("zzz"), null);
@@ -1368,6 +1370,401 @@ describe("/pi-compact command", () => {
 		assert.ok(!existsSync(PROMPT_PATH), "no file written on cancel");
 		assert.ok(notifiedWith(state, /cancelled/));
 	});
+
+	it("threshold rejects an invalid percentage with usage and no picker", async () => {
+		rmSync(AGENT_DIR, { recursive: true, force: true });
+		const { run, state } = setupCommand({}, { model: THRESHOLD_MODEL }, MISSING_OVERRIDE, AGENT_DIR);
+
+		await run("threshold abc");
+
+		assert.equal(state.customCalls.length, 0);
+		assert.equal(state.notifications.length, 1);
+		assert.equal(state.notifications[0].level, "warning");
+		assert.match(state.notifications[0].message, /usage — \/pi-compact threshold \[1-99 \| reset\]/);
+		assert.ok(!existsSync(SETTINGS_PATH), "nothing written");
+	});
+
+	it("threshold prints the current trigger and usage when there is no UI", async () => {
+		const { run, state } = setupCommand({}, { model: THRESHOLD_MODEL, hasUI: false });
+		const logged: string[] = [];
+		const originalLog = console.log;
+		console.log = (message?: string) => {
+			if (typeof message === "string") logged.push(message);
+		};
+		try {
+			await run("threshold");
+		} finally {
+			console.log = originalLog;
+		}
+
+		assert.deepEqual(state.notifications, []);
+		assert.deepEqual(state.customCalls, []);
+		// pi's default 16384 of 128000 is ~87% usage at the trigger point.
+		assert.ok(logged.some((line) => /prov\/mdl triggers at ~87% \(pi default: 16384 reserve tokens of 128000\)/.test(line)));
+		assert.ok(logged.some((line) => /usage — \/pi-compact threshold/.test(line)));
+	});
+
+	it("threshold reports a model without a context window without opening the picker", async () => {
+		const { run, state } = setupCommand({}, { model: { provider: "prov", id: "mdl", contextWindow: 0 } });
+
+		await run("threshold");
+
+		assert.equal(state.customCalls.length, 0);
+		assert.equal(state.notifications.length, 1);
+		assert.match(state.notifications[0].message, /model has no context window metadata/);
+		assert.equal(state.notifications[0].level, "error");
+	});
+
+	it("threshold notes that a no-UI choice is not applied", async () => {
+		const { run } = setupCommand({}, { model: THRESHOLD_MODEL, hasUI: false });
+		const logged: string[] = [];
+		const originalLog = console.log;
+		console.log = (message?: string) => {
+			if (typeof message === "string") logged.push(message);
+		};
+		try {
+			await run("threshold 75");
+		} finally {
+			console.log = originalLog;
+		}
+
+		assert.ok(logged.some((line) => /triggers at ~87% \(pi default/.test(line)));
+		assert.ok(logged.some((line) => /the requested choice is not applied without a UI/.test(line)));
+	});
+
+	it("threshold accepts a tab separator", async () => {
+		const { run, state } = setupCommand({}, { model: THRESHOLD_MODEL, customKeys: ["\x1b"] });
+
+		await run("threshold\t75");
+
+		// Parsed as 75: the picker opens instead of the usage warning.
+		assert.equal(state.customCalls.length, 1);
+		assert.deepEqual(state.notifications, []);
+	});
+
+	it("threshold reports a missing model without opening the picker", async () => {
+		const { run, state } = setupCommand({}, { model: undefined });
+
+		await run("threshold");
+
+		assert.equal(state.customCalls.length, 0);
+		assert.equal(state.notifications.length, 1);
+		assert.match(state.notifications[0].message, /no model selected/);
+		assert.equal(state.notifications[0].level, "error");
+	});
+
+	it("threshold previews the token value on enter without writing settings", async () => {
+		rmSync(AGENT_DIR, { recursive: true, force: true });
+		mkdirSync(AGENT_DIR, { recursive: true });
+		// Presets are 90, 75, 40, 25, reset: one down step selects 75%.
+		const { run, state } = setupCommand(
+			{},
+			{ model: THRESHOLD_MODEL, customKeys: ["\x1b[B", "\r"] },
+			MISSING_OVERRIDE,
+			AGENT_DIR,
+		);
+
+		await run("threshold");
+
+		assert.ok(
+			notifiedWith(
+				state,
+				/75% would set compaction\.modelOverrides\["prov\/mdl"\]\.reserveTokens = 32000 \(triggers at ~75% of 128000\) — Ctrl\+S to save/,
+			),
+		);
+		assert.ok(!existsSync(SETTINGS_PATH), "preview writes nothing");
+	});
+
+	it("threshold previews the reset deletion on enter without writing settings", async () => {
+		rmSync(AGENT_DIR, { recursive: true, force: true });
+		mkdirSync(AGENT_DIR, { recursive: true });
+		const settings = { compaction: { modelOverrides: { "prov/mdl": { reserveTokens: 32000 } } } };
+		const { run, state } = setupCommand(
+			settings,
+			// Four presets, then the reset entry.
+			{ model: THRESHOLD_MODEL, customKeys: ["\x1b[B", "\x1b[B", "\x1b[B", "\x1b[B", "\r"] },
+			MISSING_OVERRIDE,
+			AGENT_DIR,
+		);
+
+		await run("threshold");
+
+		assert.ok(
+			notifiedWith(
+				state,
+				/reset would delete compaction\.modelOverrides\["prov\/mdl"\]\.reserveTokens — Ctrl\+S to save/,
+			),
+		);
+		assert.ok(!existsSync(SETTINGS_PATH), "preview writes nothing");
+	});
+
+	it("threshold ctrl+s saves the per-model override and notes the reload", async () => {
+		rmSync(AGENT_DIR, { recursive: true, force: true });
+		mkdirSync(AGENT_DIR, { recursive: true });
+		const { run, state } = setupCommand(
+			{},
+			{ model: THRESHOLD_MODEL, customKeys: ["\x1b[B", "\x13"] },
+			MISSING_OVERRIDE,
+			AGENT_DIR,
+		);
+
+		await run("threshold");
+
+		assert.deepEqual(JSON.parse(readFileSync(SETTINGS_PATH, "utf-8")), {
+			compaction: { modelOverrides: { "prov/mdl": { reserveTokens: 32000 } } },
+		});
+		assert.ok(
+			notifiedWith(
+				state,
+				/settings\.json; takes effect after \/reload or a new session/,
+			),
+		);
+		assert.ok(notifiedWith(state, /reserveTokens = 32000/));
+	});
+
+	it("threshold ctrl+s on reset deletes the override", async () => {
+		rmSync(AGENT_DIR, { recursive: true, force: true });
+		mkdirSync(AGENT_DIR, { recursive: true });
+		writeFileSync(
+			SETTINGS_PATH,
+			JSON.stringify({ compaction: { modelOverrides: { "prov/mdl": { reserveTokens: 32000 } } } }),
+			"utf-8",
+		);
+		const { run, state } = setupCommand(
+			{ compaction: { modelOverrides: { "prov/mdl": { reserveTokens: 32000 } } } },
+			// Four presets, then the reset entry.
+			{ model: THRESHOLD_MODEL, customKeys: ["\x1b[B", "\x1b[B", "\x1b[B", "\x1b[B", "\x13"] },
+			MISSING_OVERRIDE,
+			AGENT_DIR,
+		);
+
+		await run("threshold");
+
+		assert.deepEqual(JSON.parse(readFileSync(SETTINGS_PATH, "utf-8")), {});
+		assert.ok(notifiedWith(state, /reset compaction\.modelOverrides\["prov\/mdl"\]/));
+	});
+
+	it("threshold escape leaves the settings file untouched", async () => {
+		rmSync(AGENT_DIR, { recursive: true, force: true });
+		mkdirSync(AGENT_DIR, { recursive: true });
+		const { run, state } = setupCommand({}, { model: THRESHOLD_MODEL, customKeys: ["\x1b"] }, MISSING_OVERRIDE, AGENT_DIR);
+
+		await run("threshold");
+
+		assert.equal(state.customCalls.length, 1);
+		assert.deepEqual(state.notifications, []);
+		assert.ok(!existsSync(SETTINGS_PATH), "nothing written");
+	});
+
+	it("threshold preselects a non-preset percentage argument", async () => {
+		rmSync(AGENT_DIR, { recursive: true, force: true });
+		mkdirSync(AGENT_DIR, { recursive: true });
+		const { run, state } = setupCommand(
+			{},
+			{ model: THRESHOLD_MODEL, customKeys: ["\r"] },
+			MISSING_OVERRIDE,
+			AGENT_DIR,
+		);
+
+		await run("threshold 50");
+
+		// 50 is not a preset, so it must get its own item and be preselected.
+		assert.match(state.customCalls[0].render(100).join("\n"), /→ 50% \(requested\)/);
+		assert.ok(
+			notifiedWith(
+				state,
+				/50% would set compaction\.modelOverrides\["prov\/mdl"\]\.reserveTokens = 64000/,
+			),
+		);
+		assert.ok(!existsSync(SETTINGS_PATH), "preview writes nothing");
+	});
+
+	it("threshold preselects the percentage argument", async () => {
+		rmSync(AGENT_DIR, { recursive: true, force: true });
+		mkdirSync(AGENT_DIR, { recursive: true });
+		const { run, state } = setupCommand(
+			{},
+			{ model: THRESHOLD_MODEL, customKeys: ["\r"] },
+			MISSING_OVERRIDE,
+			AGENT_DIR,
+		);
+
+		await run("threshold 40");
+
+		// An immediate Enter must land on 40, not index 0 (the 90 preset).
+		assert.match(state.customCalls[0].render(100).join("\n"), /→ 40%/);
+		assert.ok(
+			notifiedWith(
+				state,
+				/40% would set compaction\.modelOverrides\["prov\/mdl"\]\.reserveTokens = 76800 \(triggers at ~40% of 128000\)/,
+			),
+		);
+		assert.ok(!existsSync(SETTINGS_PATH), "preview writes nothing");
+	});
+
+	it("threshold ctrl+s reports a write error", async () => {
+		rmSync(AGENT_DIR, { recursive: true, force: true });
+		mkdirSync(AGENT_DIR, { recursive: true });
+		const original = JSON.stringify({ compaction: { reserveTokens: 100 } }, null, 2) + "\n";
+		writeFileSync(SETTINGS_PATH, original, "utf-8");
+		// Writable read, failing write: a read-only settings file.
+		chmodSync(SETTINGS_PATH, 0o444);
+		const { run, state } = setupCommand(
+			{ compaction: { reserveTokens: 100 } },
+			{ model: THRESHOLD_MODEL, customKeys: ["\x1b[B", "\x13"] },
+			MISSING_OVERRIDE,
+			AGENT_DIR,
+		);
+
+		try {
+			await run("threshold");
+		} finally {
+			chmodSync(SETTINGS_PATH, 0o644);
+		}
+
+		assert.ok(notifiedWith(state, /pi-compact: could not write .*settings\.json/));
+		assert.equal(state.notifications.find((n) => /could not write/.test(n.message))?.level, "error");
+		assert.equal(readFileSync(SETTINGS_PATH, "utf-8"), original);
+	});
+
+	it("threshold clamps a negative derived percentage to 0%", async () => {
+		// 16384 default reserve tokens on an 8k window would otherwise show ~-105%.
+		const small = { provider: "prov", id: "mdl", contextWindow: 8000 };
+		const { run, state } = setupCommand({}, { model: small, customKeys: ["\x1b"] });
+
+		await run("threshold");
+
+		const rendered = state.customCalls[0].render(100).join("\n");
+		assert.match(rendered, /triggers at ~0% \(pi default\)/);
+		assert.doesNotMatch(rendered, /-\d+%/);
+	});
+
+	it("threshold ctrl+s reset without a saved override says nothing to reset", async () => {
+		rmSync(AGENT_DIR, { recursive: true, force: true });
+		mkdirSync(AGENT_DIR, { recursive: true });
+		const { run, state } = setupCommand(
+			{},
+			{ model: THRESHOLD_MODEL, customKeys: ["\x1b[B", "\x1b[B", "\x1b[B", "\x1b[B", "\x13"] },
+			MISSING_OVERRIDE,
+			AGENT_DIR,
+		);
+
+		await run("threshold");
+
+		assert.ok(
+			notifiedWith(
+				state,
+				/nothing to reset — compaction\.modelOverrides\["prov\/mdl"\]\.reserveTokens was not set/,
+			),
+		);
+		assert.equal(state.notifications.find((n) => /nothing to reset/.test(n.message))?.level, "info");
+		assert.ok(!existsSync(SETTINGS_PATH), "no file rewritten");
+	});
+
+	it("threshold enter on reset without a saved override says nothing to reset", async () => {
+		rmSync(AGENT_DIR, { recursive: true, force: true });
+		const { run, state } = setupCommand(
+			{},
+			{ model: THRESHOLD_MODEL, customKeys: ["\x1b[B", "\x1b[B", "\x1b[B", "\x1b[B", "\r"] },
+			MISSING_OVERRIDE,
+			AGENT_DIR,
+		);
+
+		await run("threshold");
+
+		assert.ok(
+		notifiedWith(state, /nothing to reset — compaction\.modelOverrides\["prov\/mdl"\]\.reserveTokens was not set/),
+	);
+		assert.ok(!existsSync(SETTINGS_PATH), "preview writes nothing");
+	});
+
+	it("threshold enter on reset with a saved override previews the deletion", async () => {
+		rmSync(AGENT_DIR, { recursive: true, force: true });
+		mkdirSync(AGENT_DIR, { recursive: true });
+		const { run, state } = setupCommand(
+			{ compaction: { modelOverrides: { "prov/mdl": { reserveTokens: 12800 } } } },
+			{ model: THRESHOLD_MODEL, customKeys: ["\x1b[B", "\x1b[B", "\x1b[B", "\x1b[B", "\r"] },
+			MISSING_OVERRIDE,
+			AGENT_DIR,
+		);
+
+		await run("threshold");
+
+		assert.ok(
+			notifiedWith(state, /reset would delete compaction\.modelOverrides\["prov\/mdl"\]\.reserveTokens/),
+		);
+		assert.ok(!existsSync(SETTINGS_PATH), "preview writes nothing");
+	});
+
+	it("threshold preselects and saves the 1% and 99% boundaries", async () => {
+		rmSync(AGENT_DIR, { recursive: true, force: true });
+		mkdirSync(AGENT_DIR, { recursive: true });
+		for (const [arg, tokens] of [
+			["1", 126720],
+			["99", 1280],
+		] as const) {
+			const { run, state } = setupCommand(
+				{},
+				{ model: THRESHOLD_MODEL, customKeys: ["\r"] },
+				MISSING_OVERRIDE,
+				AGENT_DIR,
+			);
+			await run(`threshold ${arg}`);
+			assert.ok(
+				notifiedWith(
+					state,
+					new RegExp(
+`${arg}% would set compaction\\.modelOverrides\\["prov\\/mdl"\\]\\.reserveTokens = ${tokens}`,
+					),
+				),
+			);
+		}
+	});
+
+	it("threshold ctrl+s saves a preselected non-preset percentage", async () => {
+		rmSync(AGENT_DIR, { recursive: true, force: true });
+		mkdirSync(AGENT_DIR, { recursive: true });
+		const { run, state } = setupCommand(
+			{},
+			{ model: THRESHOLD_MODEL, customKeys: ["\x13"] },
+			MISSING_OVERRIDE,
+			AGENT_DIR,
+		);
+
+		await run("threshold 50");
+
+		assert.ok(
+			notifiedWith(
+				state,
+				/compaction\.modelOverrides\["prov\/mdl"\]\.reserveTokens = 64000 — saved to .*settings\.json; takes effect after \/reload or a new session/,
+			),
+		);
+		assert.deepEqual(JSON.parse(readFileSync(SETTINGS_PATH, "utf-8")), {
+			compaction: { modelOverrides: { "prov/mdl": { reserveTokens: 64000 } } },
+		});
+	});
+
+	it("a model spec starting with threshold is not the subcommand", async () => {
+		const { run, state } = setupCommand({}, { model: THRESHOLD_MODEL });
+
+		await run("thresholds/mdl");
+
+		assert.equal(state.customCalls.length, 0);
+		assert.ok(notifiedWith(state, /pi-compact will use thresholds\/mdl for this session/));
+		assert.ok(!notifiedWith(state, /usage — \/pi-compact threshold/));
+	});
+
+	it("threshold marks the current override active and names its source", async () => {
+		const settings = { compaction: { modelOverrides: { "prov/mdl": { reserveTokens: 32000 } } } };
+		const { run, state } = setupCommand(settings, { model: THRESHOLD_MODEL, customKeys: ["\x1b"] });
+
+		await run("threshold");
+
+		const rendered = state.customCalls[0].render(100).join("\n");
+		assert.match(rendered, /75% \(active\)/);
+		assert.doesNotMatch(rendered, /90% \(active\)/);
+		assert.match(rendered, /currently triggers at ~75% \(model override\)/);
+	});
 });
 
 describe("entry opts reach the hook and status", () => {
@@ -1451,8 +1848,10 @@ describe("entry opts reach the hook and status", () => {
 });
 
 describe("savePermanentSetting", () => {
+	let dirSeq = 0;
 	function freshAgentDir(): string {
-		const dir = join(tmpdir(), `pi-compact-save-${process.pid}-${Date.now()}`);
+		// The counter keeps sibling tests from sharing a directory within the same millisecond.
+		const dir = join(tmpdir(), `pi-compact-save-${process.pid}-${Date.now()}-${dirSeq++}`);
 		mkdirSync(dir, { recursive: true });
 		return dir;
 	}
@@ -1513,6 +1912,152 @@ describe("savePermanentSetting", () => {
 		writeFileSync(join(agentDir, "settings.json"), "{oops", "utf-8");
 
 		const result = savePermanentSetting("model", "prov/mdl", agentDir);
+
+		assert.equal(result.ok, false);
+		assert.match(result.error, /could not read/);
+		assert.equal(readFileSync(join(agentDir, "settings.json"), "utf-8"), "{oops");
+	});
+
+	function storedSettings(agentDir: string): unknown {
+		return JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf-8"));
+	}
+
+	it("writes the model override into a missing settings file", () => {
+		const agentDir = freshAgentDir();
+
+		const result = saveCompactionModelOverride(agentDir, "prov/mdl", 4096);
+
+		assert.deepEqual(result, { ok: true, wrote: true });
+		assert.deepEqual(storedSettings(agentDir), {
+			compaction: { modelOverrides: { "prov/mdl": { reserveTokens: 4096 } } },
+		});
+	});
+
+	it("preserves global siblings and other model overrides", () => {
+		const agentDir = freshAgentDir();
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			JSON.stringify({
+				defaultModel: "keep",
+				compaction: { reserveTokens: 100, modelOverrides: { "a/b": { reserveTokens: 1 } } },
+			}),
+			"utf-8",
+		);
+
+		assert.deepEqual(saveCompactionModelOverride(agentDir, "prov/mdl", 4096), { ok: true, wrote: true });
+		assert.deepEqual(storedSettings(agentDir), {
+			defaultModel: "keep",
+			compaction: {
+				reserveTokens: 100,
+				modelOverrides: { "a/b": { reserveTokens: 1 }, "prov/mdl": { reserveTokens: 4096 } },
+			},
+		});
+	});
+
+	it("reset of a keepRecentTokens-only entry is a no-op that leaves the file untouched", () => {
+		const agentDir = freshAgentDir();
+		const original =
+			JSON.stringify({ compaction: { modelOverrides: { "prov/mdl": { keepRecentTokens: 5000 } } } }, null, 2) + "\n";
+		writeFileSync(join(agentDir, "settings.json"), original, "utf-8");
+
+		const result = saveCompactionModelOverride(agentDir, "prov/mdl", undefined);
+
+		assert.deepEqual(result, { ok: true, wrote: false });
+		assert.equal(readFileSync(join(agentDir, "settings.json"), "utf-8"), original);
+	});
+
+	it("reset repairs a malformed override entry", () => {
+		const agentDir = freshAgentDir();
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			JSON.stringify({ compaction: { modelOverrides: { "prov/mdl": "junk" } } }),
+			"utf-8",
+		);
+
+		const result = saveCompactionModelOverride(agentDir, "prov/mdl", undefined);
+
+		assert.deepEqual(result, { ok: true, wrote: true });
+		// The malformed entry is removed, then empty modelOverrides and compaction prune away.
+		assert.deepEqual(storedSettings(agentDir), {});
+	});
+
+	it("preserves keepRecentTokens in the same override entry", () => {
+		const agentDir = freshAgentDir();
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			JSON.stringify({ compaction: { modelOverrides: { "prov/mdl": { keepRecentTokens: 5000 } } } }),
+			"utf-8",
+		);
+
+		assert.deepEqual(saveCompactionModelOverride(agentDir, "prov/mdl", 4096), { ok: true, wrote: true });
+		assert.deepEqual(storedSettings(agentDir), {
+			compaction: { modelOverrides: { "prov/mdl": { keepRecentTokens: 5000, reserveTokens: 4096 } } },
+		});
+	});
+
+	it("reset removes the override and prunes empty modelOverrides and compaction", () => {
+		const agentDir = freshAgentDir();
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			JSON.stringify({ compaction: { modelOverrides: { "prov/mdl": { reserveTokens: 4096 } } } }),
+			"utf-8",
+		);
+
+		assert.deepEqual(saveCompactionModelOverride(agentDir, "prov/mdl", undefined), { ok: true, wrote: true });
+		assert.deepEqual(storedSettings(agentDir), {});
+	});
+
+	it("reset keeps sibling keys in the override entry", () => {
+		const agentDir = freshAgentDir();
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			JSON.stringify({
+				compaction: { modelOverrides: { "prov/mdl": { keepRecentTokens: 5000, reserveTokens: 4096 } } },
+			}),
+			"utf-8",
+		);
+
+		assert.deepEqual(saveCompactionModelOverride(agentDir, "prov/mdl", undefined), { ok: true, wrote: true });
+		assert.deepEqual(storedSettings(agentDir), {
+			compaction: { modelOverrides: { "prov/mdl": { keepRecentTokens: 5000 } } },
+		});
+	});
+
+	it("reset on a missing settings file does not create it", () => {
+		const agentDir = freshAgentDir();
+
+		assert.deepEqual(saveCompactionModelOverride(agentDir, "prov/mdl", undefined), { ok: true, wrote: false });
+		assert.ok(!existsSync(join(agentDir, "settings.json")), "no settings file created");
+	});
+
+	it("reset without an existing override succeeds without dropping siblings", () => {
+		const agentDir = freshAgentDir();
+		const original = JSON.stringify({ defaultModel: "keep" }, null, 2) + "\n";
+		writeFileSync(join(agentDir, "settings.json"), original, "utf-8");
+
+		assert.deepEqual(saveCompactionModelOverride(agentDir, "prov/mdl", undefined), { ok: true, wrote: false });
+		// Nothing to remove: the file is left byte-identical, not re-serialized.
+		assert.equal(readFileSync(join(agentDir, "settings.json"), "utf-8"), original);
+	});
+
+	it("replaces non-object compaction and modelOverrides values", () => {
+		const agentDir = freshAgentDir();
+		const expected = { compaction: { modelOverrides: { "prov/mdl": { reserveTokens: 4096 } } } };
+
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ compaction: "nope" }), "utf-8");
+		assert.deepEqual(saveCompactionModelOverride(agentDir, "prov/mdl", 4096), { ok: true, wrote: true });
+		assert.deepEqual(storedSettings(agentDir), expected);
+
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ compaction: { modelOverrides: 7 } }), "utf-8");
+		assert.deepEqual(saveCompactionModelOverride(agentDir, "prov/mdl", 4096), { ok: true, wrote: true });
+		assert.deepEqual(storedSettings(agentDir), expected);
+	});
+
+	it("reports an error instead of writing on malformed settings", () => {
+		const agentDir = freshAgentDir();
+		writeFileSync(join(agentDir, "settings.json"), "{oops", "utf-8");
+
+		const result = saveCompactionModelOverride(agentDir, "prov/mdl", 4096);
 
 		assert.equal(result.ok, false);
 		assert.match(result.error, /could not read/);

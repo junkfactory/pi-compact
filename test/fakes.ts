@@ -154,6 +154,9 @@ export function fakeCtx(options: FakeCtxOptions = {}) {
 
 	const ctx = {
 		hasUI: options.hasUI ?? true,
+		// The session model the extension sees; undefined when a test probes the
+		// unknown-model case via `model: undefined`.
+		model: "model" in options ? options.model : undefined,
 		thinkingLevel: options.thinkingLevel,
 		scopedModels: options.scopedModels ?? [],
 		ui: {

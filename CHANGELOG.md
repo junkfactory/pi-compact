@@ -2,6 +2,7 @@
 
 ## [0.4.0]
 
+- New `/pi-compact threshold` subcommand: pick the auto-compaction trigger as a percentage of the session model's context window — the percentage counts context used, so `25` triggers once the context reaches 25% of the window (presets `90`, `75`, `40`, `25`, plus `reset`). Enter previews the resulting reserve tokens; Ctrl+S saves them as `compaction.modelOverrides["<provider>/<id>"].reserveTokens` in the global settings (`reset` clears the saved `reserveTokens`), which applies after `/reload` or a new session.
 - Threshold compaction now runs in the background: pi-compact defers pi's blocking compaction and starts the summarizer request asynchronously, so the prompt that tripped the threshold is never blocked.
 - The finished summary lands at the next compaction check, and entries appended while the request runs stay past the cut point and are kept verbatim — no context is lost, only (transiently) less compression. The `pi-compact: summary via ...` card now appears at landing time, next to pi's `[compaction]` block.
 - Further threshold triggers while a request is in flight defer again; if the context still overflows, pi's built-in blocking overflow recovery compacts as before.
@@ -12,7 +13,6 @@
 
 - Use readonly render signatures in remaining test fakes
 - Upgrade pi-ai and pi-coding-agent to 1.7.0
-
 
 ## [0.3.0]
 

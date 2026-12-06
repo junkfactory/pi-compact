@@ -17,9 +17,9 @@ const pickerItems = [
 	{ value: "other/gamma", label: "other/gamma" },
 ];
 
-function runPicker(customKeys: string[]) {
+function runPicker(customKeys: string[], preselect?: string) {
 	const { ctx, state } = fakeCtx({ customKeys });
-	return { result: pickModel(ctx as unknown as ExtensionCommandContext, pickerItems, "title"), state };
+	return { result: pickModel(ctx as unknown as ExtensionCommandContext, pickerItems, "title", preselect), state };
 }
 
 test("empty query returns all items in original order", () => {
@@ -130,4 +130,33 @@ test("ctrl+s on zero matches does not select", async () => {
 
 	assert.equal(await result, undefined);
 	assert.match(state.customCalls[0].render(100).join("\n"), /No matching/);
+});
+
+test("preselect wins over index 0 on an immediate enter", async () => {
+	const { result, state } = runPicker(["\r"], "other/gamma");
+
+	assert.deepEqual(await result, { spec: "other/gamma", permanent: false });
+	assert.match(state.customCalls[0].render(100).join("\n"), /→ other\/gamma/);
+});
+
+test("without a preselect enter takes the first item", async () => {
+	const { result } = runPicker(["\r"]);
+
+	assert.deepEqual(await result, { spec: "prov/alpha", permanent: false });
+});
+
+test("preselect matching no item falls back to the first item", async () => {
+	const { result } = runPicker(["\r"], "prov/missing");
+
+	assert.deepEqual(await result, { spec: "prov/alpha", permanent: false });
+});
+
+test("preselect survives a filter that hides other items", async () => {
+	// "t" hides prov/alpha; the preselected beta must stay highlighted.
+	const { result, state } = runPicker(["t", "\r"], "prov/beta");
+
+	assert.deepEqual(await result, { spec: "prov/beta", permanent: false });
+	const rendered = state.customCalls[0].render(100).join("\n");
+	assert.match(rendered, /→ prov\/beta/);
+	assert.doesNotMatch(rendered, /prov\/alpha/);
 });
