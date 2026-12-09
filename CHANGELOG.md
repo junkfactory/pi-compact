@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.5.0]
+
+- Bare `/pi-compact` now also shows pi's native compaction settings — `enabled`, `reserveTokens`, `keepRecentTokens`, and `modelOverrides`, each with its source — and the auto-compaction trigger percentage when the session model's context window is known.
+
 ## [0.4.0]
 
 - New `/pi-compact threshold` subcommand: pick the auto-compaction trigger as a percentage of the session model's context window — the percentage counts context used, so `25` triggers once the context reaches 25% of the window (presets `90`, `75`, `40`, `25`, plus `reset`). Enter previews the resulting reserve tokens; Ctrl+S saves them as `compaction.modelOverrides["<provider>/<id>"].reserveTokens` in the global settings (`reset` clears the saved `reserveTokens`), which applies after `/reload` or a new session.

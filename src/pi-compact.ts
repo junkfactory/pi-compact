@@ -8,6 +8,7 @@ import { pickModel } from "./picker.js";
 import { loadPromptOverride, PROMPT_OVERRIDE_PATH } from "./prompt.js";
 import { readConfig, THINKING_LEVELS } from "./settings.js";
 import { saveCompactionModelOverride, savePermanentSetting } from "./settings-write.js";
+import { buildStatusLines } from "./status.js";
 import {
 	buildThresholdItems,
 	computeReserveTokens,
@@ -117,23 +118,18 @@ export default function (
 				// Bare invocation: a status display, no picker. pi's status line
 				// shows only the latest notify, so all lines go out as one message.
 				const { config, warnings } = readConfig(pi.getSettings());
-				const current = runtimeModel === "" ? "off (default compaction)" : runtimeModel || config.model || "not configured";
-
 				const override = await loadPromptOverride(promptPath);
-				const promptLine = override.warning
-					? override.warning
-					: override.text
-						? `pi-compact prompt: ${promptPath}`
-						: "pi-compact prompt: native";
-				say(
-					[
-						...warnings,
-						`pi-compact model: ${current}`,
-						`pi-compact thinking: ${thinkingCurrent(config.thinking)}`,
-						promptLine,
-					].join("\n"),
-					warnings.length > 0 || override.warning ? "warning" : "info",
-				);
+				const { lines, severity } = buildStatusLines({
+					config,
+					warnings,
+					runtimeModel,
+					runtimeThinking,
+					promptOverride: override,
+					promptPath,
+					compaction: pi.getSettings()?.compaction,
+					model: ctx.model,
+				});
+				say(lines.join("\n"), severity);
 				return;
 			}
 

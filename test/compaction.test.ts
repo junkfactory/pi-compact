@@ -860,6 +860,51 @@ describe("/pi-compact command", () => {
 		assert.match(state.notifications[0].message, /pi-compact model/);
 	});
 
+	it("bare status derives the threshold from the session model's context window", async () => {
+		const { run, state } = setupCommand(
+			{},
+			{ model: { provider: "prov", id: "mdl", contextWindow: 1_000_000, reasoning: false } },
+		);
+
+		await run("");
+
+		assert.match(state.notifications[0].message, /pi-compact reserveTokens: 16384 \(pi default\)/);
+		assert.match(
+			state.notifications[0].message,
+			/pi-compact threshold: ~98% \(auto-compaction fires when context exceeds 983,616 of 1,000,000 tokens\)/,
+		);
+	});
+
+	it("bare status reports an inactive threshold when compaction is disabled", async () => {
+		const { run, state } = setupCommand(
+			{ compaction: { enabled: false } },
+			{ model: { provider: "prov", id: "mdl", contextWindow: 1_000_000, reasoning: false } },
+		);
+
+		await run("");
+
+		assert.match(state.notifications[0].message, /pi-compact enabled: false \(settings\)/);
+		assert.match(
+			state.notifications[0].message,
+			/pi-compact threshold: inactive \(auto-compaction is disabled — would fire at ~98%, exceeding 983,616 of 1,000,000 tokens\)/,
+		);
+	});
+
+	it("bare status resolves per-model overrides through the session model", async () => {
+		const { run, state } = setupCommand(
+			{ compaction: { modelOverrides: { "prov/mdl": { reserveTokens: 100_000 } } } },
+			{ model: { provider: "prov", id: "mdl", contextWindow: 1_000_000, reasoning: false } },
+		);
+
+		await run("");
+
+		assert.match(state.notifications[0].message, /pi-compact reserveTokens: 100000 \(model override\)/);
+		assert.match(
+			state.notifications[0].message,
+			/pi-compact threshold: ~90% \(auto-compaction fires when context exceeds 900,000 of 1,000,000 tokens\)/,
+		);
+	});
+
 	it("opens the model picker with the model status in its title", async () => {
 		const { run, state } = setupCommand({}, { customKeys: ["\x1b"] });
 

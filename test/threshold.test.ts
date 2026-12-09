@@ -3,9 +3,11 @@ import { describe, it } from "node:test";
 import {
 	buildThresholdItems,
 	computeReserveTokens,
+	DEFAULT_KEEP_RECENT_TOKENS,
 	parseThresholdArg,
 	RESET_ITEM,
 	resolveCurrentReserveTokens,
+	resolveCurrentTokenSetting,
 	THRESHOLD_PRESETS,
 } from "../src/threshold.js";
 
@@ -137,6 +139,92 @@ describe("resolveCurrentReserveTokens", () => {
 	it("ignores an override entry that only sets keepRecentTokens", () => {
 		const compaction = { reserveTokens: 500, modelOverrides: { [modelKey]: { keepRecentTokens: 20000 } } };
 		assert.deepEqual(resolveCurrentReserveTokens(compaction, modelKey), { tokens: 500, source: "global" });
+	});
+
+	it("skips the modelOverrides lookup when the model is unknown", () => {
+		const noModel = undefined as unknown as string;
+		const compaction = { reserveTokens: 500, modelOverrides: { "": { reserveTokens: 12800 } } };
+		assert.deepEqual(resolveCurrentReserveTokens(compaction, noModel), { tokens: 500, source: "global" });
+		assert.deepEqual(resolveCurrentReserveTokens({}, noModel), { tokens: 16384, source: "pi default" });
+	});
+});
+
+describe("resolveCurrentTokenSetting", () => {
+	const modelKey = "prov/mdl";
+
+	it("exports pi's keepRecentTokens default", () => {
+		assert.equal(DEFAULT_KEEP_RECENT_TOKENS, 20000);
+	});
+
+	it("prefers the model override over the global value", () => {
+		const compaction = { keepRecentTokens: 500, modelOverrides: { [modelKey]: { keepRecentTokens: 4000 } } };
+		assert.deepEqual(
+			resolveCurrentTokenSetting(compaction, modelKey, "keepRecentTokens", DEFAULT_KEEP_RECENT_TOKENS),
+			{ tokens: 4000, source: "model override" },
+		);
+	});
+
+	it("honours an override of 0", () => {
+		const compaction = { keepRecentTokens: 500, modelOverrides: { [modelKey]: { keepRecentTokens: 0 } } };
+		assert.deepEqual(
+			resolveCurrentTokenSetting(compaction, modelKey, "keepRecentTokens", DEFAULT_KEEP_RECENT_TOKENS),
+			{ tokens: 0, source: "model override" },
+		);
+	});
+
+	it("falls back to the global value", () => {
+		assert.deepEqual(
+			resolveCurrentTokenSetting({ keepRecentTokens: 500 }, modelKey, "keepRecentTokens", DEFAULT_KEEP_RECENT_TOKENS),
+			{ tokens: 500, source: "global" },
+		);
+	});
+
+	it("falls back to the passed default when nothing is set", () => {
+		const expected = { tokens: 20000, source: "pi default" };
+		assert.deepEqual(
+			resolveCurrentTokenSetting({}, modelKey, "keepRecentTokens", DEFAULT_KEEP_RECENT_TOKENS),
+			expected,
+		);
+		assert.deepEqual(
+			resolveCurrentTokenSetting(undefined, modelKey, "keepRecentTokens", DEFAULT_KEEP_RECENT_TOKENS),
+			expected,
+		);
+	});
+
+	it("falls through malformed override values to the global value", () => {
+		const badValues = ["4000", -5, 2 ** 53, Number.NaN, Number.POSITIVE_INFINITY, null, {}];
+		for (const keepRecentTokens of badValues) {
+			const compaction = { keepRecentTokens: 500, modelOverrides: { [modelKey]: { keepRecentTokens } } };
+			assert.deepEqual(
+				resolveCurrentTokenSetting(compaction, modelKey, "keepRecentTokens", DEFAULT_KEEP_RECENT_TOKENS),
+				{ tokens: 500, source: "global" },
+			);
+		}
+	});
+
+	it("falls through malformed override and global values to the default", () => {
+		const compaction = { keepRecentTokens: -1, modelOverrides: { [modelKey]: { keepRecentTokens: 1.5 } } };
+		assert.deepEqual(
+			resolveCurrentTokenSetting(compaction, modelKey, "keepRecentTokens", DEFAULT_KEEP_RECENT_TOKENS),
+			{ tokens: 20000, source: "pi default" },
+		);
+	});
+
+	it("skips the modelOverrides lookup when the model is unknown", () => {
+		const compaction = { keepRecentTokens: 500, modelOverrides: { "": { keepRecentTokens: 1 } } };
+		assert.deepEqual(
+			resolveCurrentTokenSetting(compaction, undefined, "keepRecentTokens", DEFAULT_KEEP_RECENT_TOKENS),
+			{ tokens: 500, source: "global" },
+		);
+		assert.deepEqual(
+			resolveCurrentTokenSetting(
+				{ modelOverrides: { "": { keepRecentTokens: 1 } } },
+				undefined,
+				"keepRecentTokens",
+				DEFAULT_KEEP_RECENT_TOKENS,
+			),
+			{ tokens: 20000, source: "pi default" },
+		);
 	});
 });
 

@@ -69,12 +69,14 @@ preserves the field.
 
 ## Runtime override
 
-The `/pi-compact` command adjusts the current session; the picker can also
+The `/pi-compact` command reports the current status on its own; its
+subcommands adjust the current session, and the picker can also
 persist the choice to settings:
 
 | Command | Effect |
 | --- | --- |
-| `/pi-compact` (or `/pi-compact model`) | Open an interactive model picker (session-scoped models when set, otherwise every available model; the active one is marked with `(active)`, plus an `off` entry). The picker title shows the current status and the prompt-override line is notified above it; Esc/cancel keeps the current state. Without a TUI (e.g. RPC mode), it prints the same status as text instead. |
+| `/pi-compact` | Show a status display: the pi-compact model, thinking, and prompt lines, plus pi's native compaction settings — `enabled`, `reserveTokens`, `keepRecentTokens`, and `modelOverrides` — with each token setting annotated by its source (`pi default`, `global`, or `model override`) and, when the session model carries context-window metadata, the auto-compaction trigger as `~N% (auto-compaction fires when context exceeds X of Y tokens)`. Without that metadata the trigger reads `unknown (no model selected)` or `unknown (model has no context window metadata)` instead, and with compaction disabled it reads `inactive (auto-compaction is disabled…)`. |
+| `/pi-compact model` | Open an interactive model picker (session-scoped models when set, otherwise every available model; the active one is marked with `(active)`, plus an `off` entry). The picker title shows the current status and the prompt-override line is notified above it; Esc/cancel keeps the current state. Without a TUI (e.g. RPC mode), it prints the same status as text instead. |
 | `/pi-compact prompt` | Open the prompt-override file in pi's built-in editor (Ctrl+G inside it opens your external `$EDITOR`). Missing files are prefilled with a starter template; submit saves (creating directories as needed), Esc leaves the file untouched. A saved blank override is ignored with a warning — the native prompt runs. |
 | `/pi-compact prompt reset` | Delete the prompt-override file; the native prompt runs from the next compaction. This is the clean way to revert. |
 | `/pi-compact <provider/model>` | Override the compaction model for this session. The model is validated against the model registry. |

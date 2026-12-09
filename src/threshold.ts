@@ -15,6 +15,9 @@ export const RESET_ITEM = "reset";
 /** pi's built-in `compaction.reserveTokens` default (core/settings-defaults.js:8-12). */
 const DEFAULT_RESERVE_TOKENS = 16384;
 
+/** pi's built-in `compaction.keepRecentTokens` default (core/settings-defaults.js:8-12). */
+export const DEFAULT_KEEP_RECENT_TOKENS = 20000;
+
 /** Strict integer 1..99 or the literal "reset"; undefined = invalid (caller shows usage). */
 export function parseThresholdArg(arg: string): number | "reset" | undefined {
 	if (arg === RESET_ITEM) return RESET_ITEM;
@@ -38,23 +41,43 @@ function tokenValue(value: unknown): number | undefined {
 }
 
 /**
- * Resolve the reserveTokens pi uses for `modelKey`, mirroring its precedence
- * (core/settings-manager.js:667-697): model override, then global, then default.
- * Malformed settings fall through instead of throwing, so a bad file still shows
- * a usable status line.
+ * Resolve the `field` tokens pi uses for `modelKey`, mirroring its precedence
+ * (core/settings-manager.js:667-697): model override, then global, then
+ * `defaultTokens`. `modelKey` undefined skips the `modelOverrides` lookup
+ * entirely, like pi does without a model.
+ *
+ * Unlike pi, which throws on malformed token values
+ * (core/settings-manager.js:667-683, called unguarded from agent-session),
+ * malformed values are treated as unset and fall through, so a bad settings
+ * file still shows a usable status line.
  */
-export function resolveCurrentReserveTokens(
+export function resolveCurrentTokenSetting(
 	compaction: unknown,
-	modelKey: string,
+	modelKey: string | undefined,
+	field: "reserveTokens" | "keepRecentTokens",
+	defaultTokens: number,
 ): { tokens: number; source: "model override" | "global" | "pi default" } {
 	const settings = isPlainObject(compaction) ? compaction : {};
 	const overrides = settings["modelOverrides"];
-	const entry = isPlainObject(overrides) ? overrides[modelKey] : undefined;
-	const modelTokens = isPlainObject(entry) ? tokenValue(entry["reserveTokens"]) : undefined;
+	const entry = modelKey !== undefined && isPlainObject(overrides) ? overrides[modelKey] : undefined;
+	const modelTokens = isPlainObject(entry) ? tokenValue(entry[field]) : undefined;
 	if (modelTokens !== undefined) return { tokens: modelTokens, source: "model override" };
-	const global = tokenValue(settings["reserveTokens"]);
+	const global = tokenValue(settings[field]);
 	if (global !== undefined) return { tokens: global, source: "global" };
-	return { tokens: DEFAULT_RESERVE_TOKENS, source: "pi default" };
+	return { tokens: defaultTokens, source: "pi default" };
+}
+
+/**
+ * Resolve the reserveTokens pi uses for `modelKey`, mirroring its precedence
+ * (core/settings-manager.js:667-697): model override, then global, then default.
+ * Unlike pi, which throws on malformed values, malformed settings fall through,
+ * so a bad file still shows a usable status line.
+ */
+export function resolveCurrentReserveTokens(
+	compaction: unknown,
+	modelKey: string | undefined,
+): { tokens: number; source: "model override" | "global" | "pi default" } {
+	return resolveCurrentTokenSetting(compaction, modelKey, "reserveTokens", DEFAULT_RESERVE_TOKENS);
 }
 
 /** Picker items for the presets, `(active)` marking the one in effect, plus reset. */
