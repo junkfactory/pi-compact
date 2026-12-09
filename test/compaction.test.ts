@@ -394,8 +394,9 @@ describe("session_before_compact handler", () => {
 		});
 
 		assert.deepEqual(await handler(compactEvent({ reason: "threshold" }), ctx), { cancel: true });
-		await flush();
-		assert.equal(state.notifications.length, 1);
+		// Wait instead of flush(): the background request settles on real fs work,
+		// which CI schedules slower than this assertion.
+		await waitFor(() => state.notifications.length === 1, "background tool-call warning");
 		// Nothing compacts yet: the failure defers to the next compaction check.
 		assert.match(state.notifications[0].message, /attempted a tool call; retrying at the next compaction check/);
 
