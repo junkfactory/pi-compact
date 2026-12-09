@@ -50,6 +50,8 @@ export type FakeCtxOptions = {
 	available?: Array<{ provider: string; id: string }>;
 	/** `ui.editor` behavior; default returns undefined (cancelled). */
 	editor?: (title: string, prefill?: string) => string | undefined;
+	/** Make `ui.notify` record the call and then throw; probes best-effort notify guards. */
+	notifyThrows?: boolean;
 	/**
 	 * Raw key data fed into the `ui.custom` component (the model picker) right
 	 * after it is created, e.g. "\r" (enter), "\x1b" (esc), "\x13" (ctrl+s),
@@ -161,7 +163,9 @@ export function fakeCtx(options: FakeCtxOptions = {}) {
 		scopedModels: options.scopedModels ?? [],
 		ui: {
 			notify(message: string, level?: string) {
+				// Record before throwing: tests then see the attempted notice.
 				state.notifications.push({ message, level });
+				if (options.notifyThrows) throw new Error("notify failed");
 			},
 			custom<T>(
 				factory: (

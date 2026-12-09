@@ -85,6 +85,8 @@ interface SummaryRequest {
 	tokensBefore: number;
 	/** Request signal; owns cancellation, not tied to the triggering event. */
 	signal: AbortSignal;
+	/** Background requests defer to the next compaction check instead of falling back. */
+	background?: boolean;
 	notify(message: string, level: "info" | "warning"): void;
 }
 
@@ -102,10 +104,13 @@ interface PendingBackground {
 	promise: Promise<void>;
 }
 
-/** Landing-time confirmation that a summary came from the configured model. */
-function summaryNotice(card: SummaryCardData): string {
+/**
+ * Completion-time confirmation that a summary came from the configured model.
+ * The prefix distinguishes a background request's notice from the inline path's.
+ */
+function summaryNotice(card: SummaryCardData, prefix = ""): string {
 	const tokens = card.usage ? ` (${card.usage.input} → ${card.usage.output} tokens)` : "";
-	return `pi-compact: summary via ${card.model}${tokens}`;
+	return `pi-compact: ${prefix}summary via ${card.model}${tokens}`;
 }
 
 /**
@@ -147,17 +152,14 @@ export function registerCompactionHook(
 	let ready: CompactionResult | undefined;
 
 	/**
-	 * Hands the cached summary to pi and reports it in the UI. The notification
-	 * sits here, at landing time, so it appears next to pi's compaction block.
+	 * Hands the cached summary to pi. It reports nothing: the summary already
+	 * notified at completion time, so landing stays silent to avoid duplicates.
 	 * Returns undefined when nothing is cached, so pi's default compaction runs.
 	 */
-	const landReady = (
-		notify: (message: string, level: "info" | "warning") => void,
-	): CompactionResult | undefined => {
+	const landReady = (): CompactionResult | undefined => {
 		const compaction = ready;
 		if (!compaction) return undefined;
 		ready = undefined;
-		if (lastSummary) notify(summaryNotice(lastSummary), "info");
 		return compaction;
 	};
 
@@ -172,7 +174,7 @@ export function registerCompactionHook(
 		notify: (message: string, level: "info" | "warning") => void,
 	): PendingBackground => {
 		const controller = new AbortController();
-		const request: SummaryRequest = { ...input, signal: controller.signal };
+		const request: SummaryRequest = { ...input, signal: controller.signal, background: true };
 		const promise = (async () => {
 			try {
 				const result = await runSummaryRequest(request);
@@ -180,6 +182,10 @@ export function registerCompactionHook(
 				if (!result || pending?.controller !== controller) return;
 				ready = result.compaction;
 				lastSummary = result.card;
+				// Report at completion time, once per request: landing is silent.
+				// The wording stays distinct from the inline path's so a discarded
+				// summary's notice cannot be mistaken for a landed compaction.
+				notify(summaryNotice(result.card, "background "), "info");
 			} catch (error) {
 				if (pending?.controller !== controller) return;
 				ready = undefined;
@@ -188,12 +194,7 @@ export function registerCompactionHook(
 					const message = error instanceof Error ? error.message : String(error);
 					// Nothing compacts right now: the next trigger retries this request
 					// and only its own failure falls back to pi's default compaction.
-					// A throwing notify must not reject the never-rejects promise.
-					try {
-						notify(`pi-compact: background compaction failed (${message}); retrying at the next compaction check`, "warning");
-					} catch {
-						// Notifications are best-effort.
-					}
+					notify(`pi-compact: background compaction failed (${message}); retrying at the next compaction check`, "warning");
 				}
 			} finally {
 				if (pending?.controller === controller) pending = undefined;
@@ -274,7 +275,13 @@ export function registerCompactionHook(
 
 		// Mirror pi's native behavior: a summary that tries to call tools is a failure.
 		if (response.content.some((block) => block.type === "toolCall")) {
-			input.notify("pi-compact: summary request attempted a tool call, using default compaction", "warning");
+			// A background failure compacts nothing yet: the next trigger retries.
+			input.notify(
+				input.background
+					? "pi-compact: summary request attempted a tool call; retrying at the next compaction check"
+					: "pi-compact: summary request attempted a tool call, using default compaction",
+				"warning",
+			);
 			return undefined;
 		}
 
@@ -319,8 +326,16 @@ export function registerCompactionHook(
 
 		// Warn about invalid settings before any early return, so a bad
 		// `compaction.model` is reported even when nothing is intercepted.
+		// Best-effort at the single choke point: every notify site (settings
+		// warnings, model-not-found, override/tool-call warnings, background and
+		// inline completion) throws safely, so a broken `ctx.ui.notify` can never
+		// reject the hook and discard a valid summary.
 		const notify = (message: string, level: "info" | "warning") => {
-			if (ctx.hasUI) ctx.ui.notify(message, level);
+			try {
+				if (ctx.hasUI) ctx.ui.notify(message, level);
+			} catch {
+				// Notifications are best-effort.
+			}
 		};
 		for (const warning of warnings) notify(warning, "warning");
 
@@ -335,7 +350,7 @@ export function registerCompactionHook(
 		}
 
 		// A finished summary is a complete artifact: land it for any trigger reason.
-		const cached = landReady(notify);
+		const cached = landReady();
 		if (cached) return { compaction: cached };
 
 		lastSummary = undefined;
@@ -364,7 +379,7 @@ export function registerCompactionHook(
 				if (event.reason === "threshold") return { cancel: true };
 				// Manual/overflow: wait for the in-flight summary, then land it.
 				await pending.promise;
-				const awaited = landReady(notify);
+				const awaited = landReady();
 				return awaited ? { compaction: awaited } : undefined;
 			}
 

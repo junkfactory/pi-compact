@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.6.0]
+
+- Background compactions now report completion as soon as the summary request finishes (`pi-compact: background summary via <provider/model> (N → M tokens)`), instead of staying silent until the summary lands at the next compaction check. The notice fires once per compaction; landing adds no second notification next to pi's `[compaction]` block. The distinct `background …` wording keeps a later-discarded summary's notice from reading as a landed compaction; the inline path keeps the original `pi-compact: summary via …` text.
+
 ## [0.5.0]
 
 - Bare `/pi-compact` now also shows pi's native compaction settings — `enabled`, `reserveTokens`, `keepRecentTokens`, and `modelOverrides`, each with its source — and the auto-compaction trigger percentage when the session model's context window is known.

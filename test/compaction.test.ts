@@ -38,7 +38,11 @@ const AGENT_DIR = join(tmpdir(), `pi-compact-agent-${process.pid}`);
 const SETTINGS_PATH = join(AGENT_DIR, "settings.json");
 
 function notifiedWith(state: FakeCtxState, pattern: RegExp): boolean {
-	return state.notifications.some((notification) => pattern.test(notification.message));
+	return countNotified(state, pattern) > 0;
+}
+
+function countNotified(state: FakeCtxState, pattern: RegExp): number {
+	return state.notifications.filter((notification) => pattern.test(notification.message)).length;
 }
 
 /** Lets queued microtasks (and the fake's resolved promises) run to completion. */
@@ -113,8 +117,33 @@ describe("session_before_compact handler", () => {
 		assert.equal(call.options.signal, event.signal);
 		assert.equal(call.context.systemPrompt, SUMMARIZATION_SYSTEM_PROMPT);
 		assert.ok(call.context.messages[0].content[0].text.startsWith("<conversation>"));
+		// The exact inline wording is pinned: it must not pick up the background
+		// prefix (which /summary via/ alone would also match).
 		assert.ok(notifiedWith(state, /summary via prov\/mdl \(1 → 2 tokens\)/));
-		assert.equal(state.notifications.find((n) => /summary via/.test(n.message))?.level, "info");
+		const inline = state.notifications.find((n) => /summary via/.test(n.message));
+		assert.equal(inline?.message, "pi-compact: summary via prov/mdl (1 → 2 tokens)");
+		assert.equal(inline?.level, "info");
+	});
+
+	it("returns the inline summary even when the notify throws", async () => {
+		const { handler, ctx, state } = setup({ ctx: { notifyThrows: true } });
+
+		const result = await handler(compactEvent({ reason: "manual" }), ctx);
+
+		// The best-effort guard keeps a throwing notify from rejecting the hook
+		// and discarding the valid summary; the notice is still attempted.
+		assert.equal(result?.compaction?.summary, "S");
+		assert.deepEqual(state.notifications, [{ message: "pi-compact: summary via prov/mdl (1 → 2 tokens)", level: "info" }]);
+	});
+
+	it("survives a throwing notify on the settings warning path", async () => {
+		// A malformed compaction.model reports a warning before the early return;
+		// the single best-effort guard must keep the throw from rejecting the hook.
+		const { handler, ctx, state } = setup({ settings: { compaction: { model: 42 } }, ctx: { notifyThrows: true } });
+
+		assert.equal(await handler(compactEvent(), ctx), undefined);
+		assert.equal(state.streamCalls.length, 0);
+		assert.deepEqual(state.notifications, [{ message: "pi-compact: ignoring compaction.model (expected a string)", level: "warning" }]);
 	});
 
 	it("warns and falls back when the configured model is unknown", async () => {
@@ -125,6 +154,24 @@ describe("session_before_compact handler", () => {
 		assert.equal(state.notifications.length, 1);
 		assert.match(state.notifications[0].message, /model "prov\/mdl" not found/);
 		assert.equal(state.notifications[0].level, "warning");
+	});
+
+	it("returns the inline failure fallback even when the notify throws", async () => {
+		const { handler, ctx, state } = setup({
+			ctx: {
+				notifyThrows: true,
+				complete: async () => {
+					throw new Error("boom");
+				},
+			},
+		});
+
+		// The failure notice is attempted and best-effort: the guard must not
+		// reject the hook either.
+		assert.equal(await handler(compactEvent({ reason: "manual" }), ctx), undefined);
+		assert.deepEqual(state.notifications, [
+			{ message: "pi-compact: compaction failed (boom), using default compaction", level: "warning" },
+		]);
 	});
 
 	it("warns and falls back when the completion rejects", async () => {
@@ -332,8 +379,29 @@ describe("session_before_compact handler", () => {
 		assert.equal(await handler(compactEvent(), ctx), undefined);
 		assert.equal(state.streamCalls.length, 1);
 		assert.equal(state.notifications.length, 1);
-		assert.match(state.notifications[0].message, /attempted a tool call/);
+		// The inline wording is pinned: a tool call falls back to pi here and now.
+		assert.match(state.notifications[0].message, /attempted a tool call, using default compaction/);
 		assert.equal(state.notifications[0].level, "warning");
+	});
+
+	it("reports a background tool-call failure as deferred, not as a fallback", async () => {
+		const { handler, ctx, state } = setup({
+			ctx: {
+				complete: async () => ({
+					content: [{ type: "toolCall" }, { type: "text", text: "S" }],
+				}),
+			},
+		});
+
+		assert.deepEqual(await handler(compactEvent({ reason: "threshold" }), ctx), { cancel: true });
+		await flush();
+		assert.equal(state.notifications.length, 1);
+		// Nothing compacts yet: the failure defers to the next compaction check.
+		assert.match(state.notifications[0].message, /attempted a tool call; retrying at the next compaction check/);
+
+		// Nothing was cached, so the next trigger starts a fresh request.
+		assert.deepEqual(await handler(compactEvent({ reason: "threshold" }), ctx), { cancel: true });
+		await waitFor(() => state.streamCalls.length === 2, "fresh background request after tool-call failure");
 	});
 
 	it("defaults to high reasoning for reasoning models, ignoring the session thinking level", async () => {
@@ -489,7 +557,7 @@ describe("background compaction dispatch", () => {
 		// The request owns its signal; the trigger's signal dies with the turn.
 		assert.notEqual(state.streamCalls[0].options.signal, event.signal);
 		assert.equal(deferred.pendingCount(), 1);
-		// Nothing is confirmed until the summary lands next to pi's compaction block.
+		// Nothing is confirmed until the request itself completes.
 		assert.ok(!notifiedWith(state, /summary via/));
 
 		// A second threshold trigger while it is in flight defers again, nothing new starts.
@@ -509,8 +577,9 @@ describe("background compaction dispatch", () => {
 		deferred.resolve({ content: [{ type: "text", text: "BG" }], usage: { input: 5, output: 6 } });
 		await flush();
 
-		// Attribution is landing-time: resolving the request must not notify yet.
-		assert.ok(!notifiedWith(state, /summary via/));
+		// The notice reports background completion once; landing is silent to
+		// avoid duplicates.
+		assert.ok(notifiedWith(state, /background summary via prov\/mdl \(5 → 6 tokens\)/));
 
 		const result = await handler(
 			compactEvent({ reason: "threshold", preparation: { firstKeptEntryId: "cut-2", tokensBefore: 60_000 } }),
@@ -522,7 +591,7 @@ describe("background compaction dispatch", () => {
 			compaction: { summary: "BG", firstKeptEntryId: "cut-1", tokensBefore: 41_000, usage: { input: 5, output: 6 } },
 		});
 		assert.equal(state.streamCalls.length, 1);
-		assert.ok(notifiedWith(state, /summary via prov\/mdl \(5 → 6 tokens\)/));
+		assert.equal(countNotified(state, /background summary via prov\/mdl \(5 → 6 tokens\)/), 1);
 	});
 
 	it("uses a ready summary for manual compaction", async () => {
@@ -533,13 +602,15 @@ describe("background compaction dispatch", () => {
 		await waitFor(() => deferred.pendingCount() === 1, "background summary request");
 		deferred.resolve({ content: [{ type: "text", text: "BG" }] });
 		await flush();
+		assert.ok(notifiedWith(state, /background summary via prov\/mdl/));
 
 		const result = await handler(compactEvent({ reason: "manual", preparation: { firstKeptEntryId: "later" } }), ctx);
 
 		assert.equal(result?.compaction?.summary, "BG");
 		assert.equal(result?.compaction?.firstKeptEntryId, "cut-1");
 		assert.equal(state.streamCalls.length, 1, "no second request for a cached summary");
-		assert.ok(notifiedWith(state, /summary via prov\/mdl/));
+		assert.equal(countNotified(state, /summary via prov\/mdl/), 1, "landing must not repeat the completion notice");
+		assert.equal(countNotified(state, /(?<!background )summary via prov\/mdl/), 0, "the inline wording never appears for a background summary");
 	});
 
 	it("awaits an in-flight request for manual compaction", async () => {
@@ -562,6 +633,7 @@ describe("background compaction dispatch", () => {
 		assert.equal(result?.compaction?.summary, "BG");
 		assert.equal(result?.compaction?.firstKeptEntryId, "cut-1");
 		assert.equal(state.streamCalls.length, 1);
+		assert.equal(countNotified(state, /background summary via prov\/mdl/), 1);
 	});
 
 	it("blocks overflow inline and never cancels", async () => {
@@ -588,6 +660,7 @@ describe("background compaction dispatch", () => {
 		await waitFor(() => deferred.pendingCount() === 1, "background summary request");
 		deferred.resolve({ content: [{ type: "text", text: "BG" }] });
 		await flush();
+		assert.ok(notifiedWith(state, /background summary via prov\/mdl/));
 
 		const result = await handler(compactEvent({ reason: "overflow", preparation: { firstKeptEntryId: "later" } }), ctx);
 
@@ -595,6 +668,7 @@ describe("background compaction dispatch", () => {
 		assert.equal(result?.compaction?.summary, "BG");
 		assert.equal(result?.compaction?.firstKeptEntryId, "cut-1");
 		assert.equal(state.streamCalls.length, 1);
+		assert.equal(countNotified(state, /summary via prov\/mdl/), 1, "landing must not repeat the completion notice");
 	});
 
 	it("clears state after a background failure so the next trigger falls back to pi's default", async () => {
@@ -703,6 +777,49 @@ describe("background compaction dispatch", () => {
 		await flush();
 		assert.deepEqual(await handler(compactEvent({ reason: "threshold" }), ctx), { cancel: true });
 		await waitFor(() => state.streamCalls.length === 2, "fresh background request after reset");
+	});
+
+	it("does not re-notify when a completed summary is discarded without landing", async () => {
+		const deferred = deferredComplete();
+		const { handler, ctx, state, sessionShutdown, reset } = setup({ ctx: { complete: deferred.complete } });
+
+		assert.deepEqual(await handler(compactEvent(THRESHOLD), ctx), { cancel: true });
+		await waitFor(() => deferred.pendingCount() === 1, "background summary request");
+		deferred.resolve({ content: [{ type: "text", text: "BG" }] });
+		await flush();
+		assert.equal(countNotified(state, /background summary via prov\/mdl/), 1);
+
+		// The session_start reset discards the cache; discarding adds no notice.
+		reset();
+		assert.equal(state.notifications.length, 1);
+
+		// Same for session_shutdown after a second cycle completes.
+		assert.deepEqual(await handler(compactEvent(THRESHOLD), ctx), { cancel: true });
+		await waitFor(() => deferred.pendingCount() === 1, "second background summary request");
+		deferred.resolve({ content: [{ type: "text", text: "BG2" }] });
+		await flush();
+		assert.equal(state.notifications.length, 2);
+		sessionShutdown();
+		assert.equal(state.notifications.length, 2, "shutdown discards silently");
+	});
+
+	it("caches the summary even when the completion notify throws", async () => {
+		const deferred = deferredComplete();
+		const { handler, ctx, state } = setup({ ctx: { complete: deferred.complete, notifyThrows: true } });
+
+		assert.deepEqual(await handler(compactEvent(THRESHOLD), ctx), { cancel: true });
+		await waitFor(() => deferred.pendingCount() === 1, "background summary request");
+		deferred.resolve({ content: [{ type: "text", text: "BG" }] });
+		await flush();
+
+		// The never-rejects promise swallowed the throwing notify; the notice was
+		// attempted once and the summary must still be cached and landable.
+		assert.deepEqual(state.notifications, [
+			{ message: "pi-compact: background summary via prov/mdl", level: "info" },
+		]);
+		const result = await handler(compactEvent({ reason: "manual", preparation: { firstKeptEntryId: "cut-1" } }), ctx);
+		assert.equal(result?.compaction?.summary, "BG");
+		assert.equal(state.notifications.length, 1, "landing adds no notice");
 	});
 });
 

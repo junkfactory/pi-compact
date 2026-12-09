@@ -49,7 +49,7 @@ pi's auto-compaction trigger is an absolute token count, but
 `/pi-compact threshold` expresses it as a percentage of the session model's
 context window and converts:
 
-```
+```text
 reserveTokens = (1 − pct/100) × contextWindow
 ```
 
@@ -139,12 +139,18 @@ Omit conversational filler.
 The `session_before_compact` hook fires for manual, threshold, and overflow
 compaction alike. A successful interception leaves durable proof in the
 transcript: a dim `pi-compact: summary via <provider/model> (N → M tokens)`
-line rendered directly under pi's `[compaction]` block (and an info
-notification for RPC clients). The line is stored as a custom session entry,
-so it survives restarts, reloads, and tree navigation — open any old session
-and you can still see which model produced each summary. Failures of two kinds are retried up to 3 attempts with
-1s then 2s backoff (delays configurable via the extension options for
-tests): errors thrown by the summary request, and provider failures returned
+line rendered directly under pi's `[compaction]` block. The line is stored as
+a custom session entry, so it survives restarts, reloads, and tree navigation
+— open any old session and you can still see which model produced each
+summary. The info notification (for the TUI and RPC clients) fires when the
+summary request completes — for a background compaction that is the moment it
+finishes, not when it later lands — and fires once per compaction.
+The background wording says `background summary via …`, so a notice for a
+summary that is later discarded (shutdown, restart, pi-compact turned off)
+cannot be mistaken for a landed compaction. Failures of two kinds are retried
+up to 3 attempts with 1s then 2s backoff (delays configurable via the
+extension options for tests): errors thrown by the summary request, and
+provider failures returned
 as a response with `stopReason: "error"` — in both cases the provider's own
 error text ends up in the warning. A truncated response (`stopReason:
 "length"`) is never retried: partial text must not become a checkpoint. Any
