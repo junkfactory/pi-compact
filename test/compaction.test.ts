@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionCommandContext, SessionBeforeCompactResult } from "@earendil-works/pi-coding-agent";
 import { registerCompactionHook } from "../src/compaction.js";
 import defaultExtension from "../src/pi-compact.js";
 import { saveCompactionModelOverride, savePermanentSetting } from "../src/settings-write.js";
@@ -593,6 +593,76 @@ describe("background compaction dispatch", () => {
 		});
 		assert.equal(state.streamCalls.length, 1);
 		assert.equal(countNotified(state, /background summary via prov\/mdl \(5 → 6 tokens\)/), 1);
+	});
+
+	it("prompts pi to land a finished background summary immediately when the agent is idle", async () => {
+		const deferred = deferredComplete();
+		// The fake's compact() replays pi's manual path: re-invoke the registered
+		// session_before_compact handler, so the test exercises the real handoff
+		// (proactive call → re-entry → landReady) instead of trusting the counter.
+		let reenter: () => void = () => {};
+		let landed: SessionBeforeCompactResult | undefined;
+		const { handler, ctx, state } = setup({
+			ctx: {
+				complete: deferred.complete,
+				compact: () => reenter(),
+			},
+		});
+		reenter = () => {
+			void handler(compactEvent({ reason: "manual" }), ctx).then((result) => {
+				landed = result;
+			});
+		};
+
+		assert.deepEqual(
+			await handler(compactEvent({ reason: "threshold", preparation: { firstKeptEntryId: "cut-1", tokensBefore: 41_000 } }), ctx),
+			{ cancel: true },
+		);
+		await waitFor(() => deferred.pendingCount() === 1, "background summary request");
+		assert.equal(state.compactCalls, 0, "nothing to land while the request is in flight");
+
+		deferred.resolve({ content: [{ type: "text", text: "BG" }], usage: { input: 5, output: 6 } });
+		await waitFor(() => landed !== undefined, "proactive ctx.compact() re-entry landed the summary");
+
+		// The re-entry consumed the cache: the original cut point, no new request.
+		assert.deepEqual(landed, {
+			compaction: { summary: "BG", firstKeptEntryId: "cut-1", tokensBefore: 41_000, usage: { input: 5, output: 6 } },
+		});
+		assert.equal(state.compactCalls, 1);
+		assert.equal(state.streamCalls.length, 1);
+	});
+
+	it("does not land proactively while the agent is streaming", async () => {
+		const deferred = deferredComplete();
+		const { handler, ctx, state } = setup({ ctx: { complete: deferred.complete, isIdle: false } });
+
+		assert.deepEqual(await handler(compactEvent({ reason: "threshold" }), ctx), { cancel: true });
+		await waitFor(() => deferred.pendingCount() === 1, "background summary request");
+		deferred.resolve({ content: [{ type: "text", text: "BG" }] });
+		await waitFor(() => notifiedWith(state, /background summary via prov\/mdl/), "completion notice");
+
+		await flush();
+		assert.equal(state.compactCalls, 0, "the streaming turn's own post-run check must land the summary");
+	});
+
+	it("defers proactive landing while a trigger is awaiting the in-flight summary", async () => {
+		const deferred = deferredComplete();
+		const { handler, ctx, state } = setup({ ctx: { complete: deferred.complete } });
+
+		assert.deepEqual(await handler(compactEvent({ reason: "threshold" }), ctx), { cancel: true });
+		await waitFor(() => deferred.pendingCount() === 1, "background summary request");
+
+		// A manual trigger parks on the in-flight summary; completing it must feed
+		// the awaiting trigger, not fire a nested ctx.compact() that would consume
+		// the cache first.
+		const manual = handler(compactEvent({ reason: "manual" }), ctx);
+		await flush();
+		deferred.resolve({ content: [{ type: "text", text: "BG" }] });
+		const result = await manual;
+
+		assert.equal(result?.compaction?.summary, "BG");
+		assert.equal(result?.compaction?.firstKeptEntryId, "e1");
+		assert.equal(state.compactCalls, 0, "no nested compact while a trigger is awaiting");
 	});
 
 	it("uses a ready summary for manual compaction", async () => {

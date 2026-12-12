@@ -52,6 +52,10 @@ export type FakeCtxOptions = {
 	editor?: (title: string, prefill?: string) => string | undefined;
 	/** Make `ui.notify` record the call and then throw; probes best-effort notify guards. */
 	notifyThrows?: boolean;
+	/** `ctx.isIdle()` value; default true (agent settled). */
+	isIdle?: boolean;
+	/** `ctx.compact()` behavior; default records the call and does nothing. */
+	compact?: () => void;
 	/**
 	 * Raw key data fed into the `ui.custom` component (the model picker) right
 	 * after it is created, e.g. "\r" (enter), "\x1b" (esc), "\x13" (ctrl+s),
@@ -71,6 +75,8 @@ export type FakeCtxState = {
 	streamCalls: Array<{ model: unknown; context: FakeChatContext; options: FakeChatOptions }>;
 	customCalls: FakeCustomCall[];
 	editorCalls: Array<{ title: string; prefill: string | undefined; returned: string | undefined }>;
+	/** `ctx.compact()` invocations, for asserting the proactive landing. */
+	compactCalls: number;
 };
 
 async function defaultComplete(): Promise<FakeCompletion> {
@@ -138,7 +144,14 @@ export function fakeCtx(options: FakeCtxOptions = {}) {
 	// `model` may be deliberately undefined (unknown-model case), so probe the key.
 	const model = "model" in options ? options.model : { reasoning: false };
 	const complete = options.complete ?? defaultComplete;
-	const state: FakeCtxState = { notifications: [], findCalls: [], streamCalls: [], customCalls: [], editorCalls: [] };
+	const state: FakeCtxState = {
+		notifications: [],
+		findCalls: [],
+		streamCalls: [],
+		customCalls: [],
+		editorCalls: [],
+		compactCalls: 0,
+	};
 
 	const modelRegistry = {
 		find(provider: string, modelId: string) {
@@ -193,6 +206,11 @@ export function fakeCtx(options: FakeCtxOptions = {}) {
 			},
 		},
 		modelRegistry,
+		isIdle: () => options.isIdle ?? true,
+		compact: () => {
+			state.compactCalls += 1;
+			options.compact?.();
+		},
 	};
 
 	return { ctx: ctx as unknown as ExtensionContext, state };

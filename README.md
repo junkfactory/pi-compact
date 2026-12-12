@@ -144,7 +144,11 @@ a custom session entry, so it survives restarts, reloads, and tree navigation
 — open any old session and you can still see which model produced each
 summary. The info notification (for the TUI and RPC clients) fires when the
 summary request completes — for a background compaction that is the moment it
-finishes, not when it later lands — and fires once per compaction.
+finishes, not when it later lands — and fires once per compaction. When the
+agent is idle at that moment, pi-compact prompts pi to run a compaction check
+right away, so the `[compaction]` block appears immediately instead of waiting
+for the next message to trigger one; a turn that is still streaming lands the
+summary at its own post-run check as before.
 The background wording says `background summary via …`, so a notice for a
 summary that is later discarded (shutdown, restart, pi-compact turned off)
 cannot be mistaken for a landed compaction. Failures of two kinds are retried

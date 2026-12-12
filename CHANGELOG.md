@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.7.0]
+
+- A finished background summary now lands immediately when the agent is idle: pi-compact calls `ctx.compact()` right after the completion notice, so pi's `[compaction]` block appears at once instead of waiting for the next user message to trigger the next compaction check. A turn that is still streaming keeps landing the summary at its own post-run check, a trigger awaiting the in-flight summary still consumes the cache itself (no nested landing), and a failed or superseded request never triggers a landing.
+
 ## [0.6.0]
 
 - Background compactions now report completion as soon as the summary request finishes (`pi-compact: background summary via <provider/model> (N → M tokens)`), instead of staying silent until the summary lands at the next compaction check. The notice fires once per compaction; landing adds no second notification next to pi's `[compaction]` block. The distinct `background …` wording keeps a later-discarded summary's notice from reading as a landed compaction; the inline path keeps the original `pi-compact: summary via …` text.

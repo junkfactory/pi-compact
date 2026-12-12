@@ -150,6 +150,8 @@ export function registerCompactionHook(
 	let pending: PendingBackground | undefined;
 	/** Finished summary waiting for the next compaction trigger to land. */
 	let ready: CompactionResult | undefined;
+	/** A trigger is awaiting the in-flight summary; landing must not race it. */
+	let awaitingTrigger = false;
 
 	/**
 	 * Hands the cached summary to pi. It reports nothing: the summary already
@@ -168,10 +170,14 @@ export function registerCompactionHook(
 	 * controller (never `event.signal`, which an unrelated turn can abort) and a
 	 * promise that settles once the result is cached in `ready`, or once state is
 	 * cleared on failure/abort. The promise never rejects.
+	 *
+	 * `requestLanding` lets a finished summary land at once (see the idle check
+	 * in `session_before_compact`) instead of waiting for the next trigger.
 	 */
 	const startBackground = (
 		input: Omit<SummaryRequest, "signal">,
 		notify: (message: string, level: "info" | "warning") => void,
+		requestLanding: () => void,
 	): PendingBackground => {
 		const controller = new AbortController();
 		const request: SummaryRequest = { ...input, signal: controller.signal, background: true };
@@ -186,6 +192,8 @@ export function registerCompactionHook(
 				// The wording stays distinct from the inline path's so a discarded
 				// summary's notice cannot be mistaken for a landed compaction.
 				notify(summaryNotice(result.card, "background "), "info");
+				// Then try to land it immediately; the deferred fallback stays.
+				requestLanding();
 			} catch (error) {
 				if (pending?.controller !== controller) return;
 				ready = undefined;
@@ -349,6 +357,28 @@ export function registerCompactionHook(
 			return undefined;
 		}
 
+		/**
+		 * Prompts pi to run a compaction check so a cached summary lands now.
+		 * pi only checks the threshold at turn boundaries, so a background summary
+		 * finishing while the agent is idle would otherwise stay invisible until
+		 * the user sends the next message. When idle, `ctx.compact()` re-enters
+		 * `session_before_compact`, `landReady()` hands the cached summary back —
+		 * no new request — and pi renders its `[compaction]` entry at once.
+		 * Streaming turns skip this: their own post-run check lands the summary.
+		 * The `ready` guard keeps the call from triggering pi's native compaction
+		 * when the cache is gone, `awaitingTrigger` yields to a trigger that is
+		 * already about to consume the cache, and try/catch keeps landing
+		 * best-effort with the deferred fallback intact.
+		 */
+		const requestLanding = () => {
+			if (!ready || awaitingTrigger || !ctx.isIdle()) return;
+			try {
+				ctx.compact();
+			} catch {
+				// Landing stays deferred to the next compaction check.
+			}
+		};
+
 		// A finished summary is a complete artifact: land it for any trigger reason.
 		const cached = landReady();
 		if (cached) return { compaction: cached };
@@ -378,7 +408,12 @@ export function registerCompactionHook(
 				// context, whose reserve headroom covers another turn.
 				if (event.reason === "threshold") return { cancel: true };
 				// Manual/overflow: wait for the in-flight summary, then land it.
-				await pending.promise;
+				awaitingTrigger = true;
+				try {
+					await pending.promise;
+				} finally {
+					awaitingTrigger = false;
+				}
 				const awaited = landReady();
 				return awaited ? { compaction: awaited } : undefined;
 			}
@@ -401,8 +436,9 @@ export function registerCompactionHook(
 
 			if (event.reason === "threshold") {
 				// Start the summary in the background and cancel this trigger: the
-				// loop proceeds and the result lands at a later compaction check.
-				pending = startBackground(request, notify);
+				// loop proceeds and the result lands at a later compaction check
+				// (immediately via `requestLanding` when the agent is idle).
+				pending = startBackground(request, notify, requestLanding);
 				return { cancel: true };
 			}
 
