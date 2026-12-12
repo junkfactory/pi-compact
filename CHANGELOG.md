@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.8.0]
+
+- The `/pi-compact model` picker now shows each model's label next to its spec (e.g. `prov/mdl (preset · active)`), orders ranked models first, and demotes higher-ranked copies while typing so secondary copies rank after the primary in search results — matching pi's own `/model` ranking (pi 1.9.0 model metadata).
+- Upgraded the pi SDK dependencies to 1.10.0 (`@earendil-works/pi-ai`, `@earendil-works/pi-coding-agent`, transitive `pi-tui`); no API changes were needed.
+
 ## [0.7.0]
 
 - A finished background summary now lands immediately when the agent is idle: pi-compact calls `ctx.compact()` right after the completion notice, so pi's `[compaction]` block appears at once instead of waiting for the next user message to trigger the next compaction check. A turn that is still streaming keeps landing the summary at its own post-run check, a trigger awaiting the in-flight summary still consumes the cache itself (no nested landing), and a failed or superseded request never triggers a landing.

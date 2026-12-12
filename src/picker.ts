@@ -13,13 +13,29 @@ import {
 
 export type PickResult = { spec: string; permanent: boolean };
 
+/** Picker row. `modelLabel` and `rank` come from pi-ai's optional model fields. */
+export type PickerEntry = SelectItem & { modelLabel?: string; rank?: number };
+
+/** Ranked entries first (ascending rank); unranked after, stable within each group. */
+export function sortByRank(items: PickerEntry[]): PickerEntry[] {
+	const max = Number.MAX_SAFE_INTEGER;
+	return [...items].sort((a, b) => (a.rank ?? max) - (b.rank ?? max));
+}
+
+/** Row label: the value followed by its non-empty tags, e.g. `prov/mdl (preset · active)`. */
+export function pickerLabel(value: string, tags: (string | undefined)[]): string {
+	const shown = tags.filter((tag): tag is string => !!tag);
+	return shown.length > 0 ? `${value} (${shown.join(" · ")})` : value;
+}
+
 /**
  * Fuzzy-filter picker items on a search query, matching against the item
  * value (the model spec / thinking level) only. Labels carry presentation
- * markers like "(active)" that would pollute matching.
+ * markers like "(active)" that would pollute matching. Rank only demotes:
+ * a higher or absent rank adds to the match score, never hides an item.
  */
-export function filterItems(items: SelectItem[], query: string): SelectItem[] {
-	return fuzzyFilter(items, query, (item) => item.value);
+export function filterItems(items: PickerEntry[], query: string): PickerEntry[] {
+	return fuzzyFilter(items, query, (item) => item.value, (item) => item.rank ?? 10);
 }
 
 /**

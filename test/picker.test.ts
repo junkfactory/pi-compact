@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { fakeCtx } from "./fakes.js";
-import { filterItems, pickModel, type PickResult } from "../src/picker.js";
+import { filterItems, pickerLabel, pickModel, sortByRank, type PickResult } from "../src/picker.js";
 
 const items = [
 	{ value: "openrouter/anthropic/claude-opus-4-5", label: "openrouter/anthropic/claude-opus-4-5" },
@@ -159,4 +159,32 @@ test("preselect survives a filter that hides other items", async () => {
 	const rendered = state.customCalls[0].render(100).join("\n");
 	assert.match(rendered, /→ prov\/beta/);
 	assert.doesNotMatch(rendered, /prov\/alpha/);
+});
+
+test("sortByRank orders ranked entries first, unset ranks last, stable within groups", () => {
+	const sorted = sortByRank([
+		{ value: "a/unset-1", label: "a/unset-1" },
+		{ value: "b/rank-2", label: "b/rank-2", rank: 2 },
+		{ value: "c/unset-2", label: "c/unset-2" },
+		{ value: "d/rank-0", label: "d/rank-0", rank: 0 },
+	]);
+	assert.deepEqual(sorted.map((item) => item.value), ["d/rank-0", "b/rank-2", "a/unset-1", "c/unset-2"]);
+});
+
+test("pickerLabel combines model label and active, or either alone", () => {
+	assert.equal(pickerLabel("prov/mdl", ["preset", "active"]), "prov/mdl (preset \u00b7 active)");
+	assert.equal(pickerLabel("prov/mdl", [undefined, "active"]), "prov/mdl (active)");
+	assert.equal(pickerLabel("prov/mdl", ["preset", undefined]), "prov/mdl (preset)");
+	assert.equal(pickerLabel("prov/mdl", [undefined, undefined]), "prov/mdl");
+});
+
+test("rank demotes a secondary copy in search without dropping it", () => {
+	const result = filterItems(
+		[
+			{ value: "prov/alpha-copy", label: "prov/alpha-copy", rank: 1 },
+			{ value: "prov/alpha", label: "prov/alpha", rank: 0 },
+		],
+		"alpha",
+	).map((item) => item.value);
+	assert.deepEqual(result, ["prov/alpha", "prov/alpha-copy"]);
 });

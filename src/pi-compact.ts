@@ -4,7 +4,7 @@ import { Text, type SelectItem } from "@earendil-works/pi-tui";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { registerCompactionHook, resolveModel, SUMMARY_ENTRY_TYPE, type SummaryCardData } from "./compaction.js";
-import { pickModel } from "./picker.js";
+import { pickerLabel, pickModel, sortByRank, type PickerEntry } from "./picker.js";
 import { loadPromptOverride, PROMPT_OVERRIDE_PATH } from "./prompt.js";
 import { readConfig, THINKING_LEVELS } from "./settings.js";
 import { saveCompactionModelOverride, savePermanentSetting } from "./settings-write.js";
@@ -48,9 +48,16 @@ const PROMPT_TEMPLATE =
  * Model specs offered by the picker: session-scoped models when the session has
  * scoping (mirrors pi's built-in /model picker), otherwise every available model.
  */
-function pickerModelSpecs(ctx: { scopedModels: readonly { model: { provider: string; id: string } }[]; modelRegistry: { getAvailable(): { provider: string; id: string }[] } }): string[] {
+type PickerModel = { provider: string; id: string; label?: string; rank?: number };
+
+function pickerModelEntries(ctx: { scopedModels: readonly { model: PickerModel }[]; modelRegistry: { getAvailable(): PickerModel[] } }): PickerEntry[] {
 	const models = ctx.scopedModels.length > 0 ? ctx.scopedModels.map((scoped) => scoped.model) : ctx.modelRegistry.getAvailable();
-	return [...new Set(models.map((model) => `${model.provider}/${model.id}`))];
+	const byValue = new Map<string, PickerEntry>();
+	for (const model of models) {
+		const value = `${model.provider}/${model.id}`;
+		if (!byValue.has(value)) byValue.set(value, { value, label: value, modelLabel: model.label, rank: model.rank });
+	}
+	return [...byValue.values()];
 }
 
 /**
@@ -153,10 +160,12 @@ export default function (
 				// Interactive: a picker mirroring pi's model list; Esc/cancel keeps
 				// the current state. The title carries the model status.
 				const active = runtimeModel || configured;
-				const items: SelectItem[] = pickerModelSpecs(ctx).map((spec) => ({
-					value: spec,
-					label: spec === active && runtimeModel !== "" ? `${spec} (active)` : spec,
-				}));
+				const items: PickerEntry[] = sortByRank(
+					pickerModelEntries(ctx).map((entry) => ({
+						...entry,
+						label: pickerLabel(entry.value, [entry.modelLabel, entry.value === active && runtimeModel !== "" ? "active" : undefined]),
+					})),
+				);
 				items.push({ value: OFF_ITEM, label: runtimeModel === "" ? `${OFF_LABEL} (active)` : OFF_LABEL });
 				const choice = await pickModel(ctx, items, `pi-compact compaction model — current: ${current}`);
 				if (choice === undefined) return;
