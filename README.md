@@ -139,7 +139,14 @@ Omit conversational filler.
 The `session_before_compact` hook fires for manual, threshold, and overflow
 compaction alike. A successful interception leaves durable proof in the
 transcript: a dim `pi-compact: summary via <provider/model> (N → M tokens)`
-line rendered directly under pi's `[compaction]` block. The line is stored as
+line rendered directly under pi's `[compaction]` block. `N` is the summarizer
+request's total prompt size — input plus cached tokens. Cache-reporting
+providers (OpenAI-style providers) report nearly all prompt tokens as cache
+writes and leave `input` near zero, so the total counts the cached tokens in
+instead of showing a misleading near-zero input. The line appends `; N cached`
+when the provider reported cached tokens, with a `(R read / W written)`
+breakout when both are nonzero: cache writes are billed at a premium, so the
+split is cost-relevant. The line is stored as
 a custom session entry, so it survives restarts, reloads, and tree navigation
 — open any old session and you can still see which model produced each
 summary. The info notification (for the TUI and RPC clients) fires when the

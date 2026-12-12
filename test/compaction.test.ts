@@ -125,6 +125,27 @@ describe("session_before_compact handler", () => {
 		assert.equal(inline?.level, "info");
 	});
 
+	it("reports the total prompt tokens and the cached split in the notice", async () => {
+		const { handler, ctx, state } = setup({
+			ctx: {
+				complete: scriptComplete([
+					{
+						content: [{ type: "text", text: "S" }],
+						usage: { input: 2_721, output: 2_718, cacheRead: 0, cacheWrite: 69_703 },
+					},
+				]),
+			},
+		});
+
+		await handler(compactEvent(), ctx);
+
+		// The total counts the cached tokens in, so a cache-reporting provider
+		// shows the real request size instead of the near-zero uncached input.
+		const inline = state.notifications.find((n) => /summary via/.test(n.message));
+		assert.equal(inline?.message, "pi-compact: summary via prov/mdl (72,424 → 2,718 tokens; 69,703 cached)");
+		assert.equal(inline?.level, "info");
+	});
+
 	it("returns the inline summary even when the notify throws", async () => {
 		const { handler, ctx, state } = setup({ ctx: { notifyThrows: true } });
 
@@ -964,6 +985,8 @@ describe("summary card renderer", () => {
 	it("renders the model and token counts", () => {
 		const { pi, state } = fakePi({ settings: {} });
 		defaultExtension(pi, { promptOverridePath: MISSING_OVERRIDE });
+		// No cached fields: the old format survives for cards created before
+	// cacheRead/cacheWrite were captured.
 		const lines = renderCard(summaryCardRenderer(state.entryRenderers), {
 			model: "opencode-go/beam-free",
 			prompt: "native",
@@ -972,6 +995,43 @@ describe("summary card renderer", () => {
 		});
 
 		assert.match(lines.join("\n"), /pi-compact: summary via opencode-go\/beam-free @ high effort \(9,347 → 4,692 tokens\)/);
+	});
+
+	it("renders the total prompt tokens and the cached split", () => {
+		const { pi, state } = fakePi({ settings: {} });
+		defaultExtension(pi, { promptOverridePath: MISSING_OVERRIDE });
+		const lines = renderCard(summaryCardRenderer(state.entryRenderers), {
+			model: "opencode-go/beam-free",
+			prompt: "native",
+			thinking: "high",
+			usage: { input: 2_721, output: 2_718, cacheRead: 0, cacheWrite: 69_703 },
+		});
+
+		assert.match(lines.join("\n"), /\(72,424 → 2,718 tokens; 69,703 cached\)/);
+	});
+
+	it("breaks out the cached split when read and write are both reported", () => {
+		const { pi, state } = fakePi({ settings: {} });
+		defaultExtension(pi, { promptOverridePath: MISSING_OVERRIDE });
+		const lines = renderCard(summaryCardRenderer(state.entryRenderers), {
+			model: "prov/mdl",
+			prompt: "native",
+			usage: { input: 100, output: 50, cacheRead: 64, cacheWrite: 69_703 },
+		});
+
+		assert.match(lines.join("\n"), /\(69,867 → 50 tokens; 69,767 cached \(64 read \/ 69,703 written\)\)/);
+	});
+
+	it("omits the cached split when the provider reports zero cached tokens", () => {
+		const { pi, state } = fakePi({ settings: {} });
+		defaultExtension(pi, { promptOverridePath: MISSING_OVERRIDE });
+		const lines = renderCard(summaryCardRenderer(state.entryRenderers), {
+			model: "prov/mdl",
+			prompt: "native",
+			usage: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+		});
+
+		assert.match(lines.join("\n"), /\(1 → 2 tokens\)/);
 	});
 
 	it("omits token counts when usage is missing", () => {

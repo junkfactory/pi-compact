@@ -3,7 +3,7 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { Text, type SelectItem } from "@earendil-works/pi-tui";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { registerCompactionHook, resolveModel, SUMMARY_ENTRY_TYPE, type SummaryCardData } from "./compaction.js";
+import { formatCardTokens, registerCompactionHook, resolveModel, SUMMARY_ENTRY_TYPE, type SummaryCardData } from "./compaction.js";
 import { pickerLabel, pickModel, sortByRank, type PickerEntry } from "./picker.js";
 import { loadPromptOverride, PROMPT_OVERRIDE_PATH } from "./prompt.js";
 import { readConfig, THINKING_LEVELS } from "./settings.js";
@@ -28,13 +28,9 @@ const summaryCardRenderer: EntryRenderer<SummaryCardData> = (entry, _options, th
 	const data = entry.data;
 	if (!data?.model) return undefined;
 	const effort = data.thinking && data.thinking !== "off" ? ` @ ${data.thinking} effort` : "";
-	const tokens = data.usage ? ` (${fmtTokens(data.usage.input)} → ${fmtTokens(data.usage.output)} tokens)` : "";
-	return new Text(theme.fg("dim", `pi-compact: summary via ${data.model}${effort}${tokens}`));
+	const tokens = formatCardTokens(data.usage);
+	return new Text(theme.fg("dim", `pi-compact: summary via ${data.model}${effort}${tokens ? ` ${tokens}` : ""}`));
 };
-
-function fmtTokens(n: number): string {
-	return n.toLocaleString("en-US");
-}
 
 const OFF_ITEM = "off";
 const OFF_LABEL = "off — pi default compaction";

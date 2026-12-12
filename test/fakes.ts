@@ -25,7 +25,7 @@ export type FakeChatOptions = {
 /** The `AssistantMessage` fields the hook reads, with inert defaults for the rest. */
 export type FakeCompletion = {
 	content: Array<{ type: string; text?: string }>;
-	usage?: { input: number; output: number };
+	usage?: { input: number; output: number; cacheRead?: number; cacheWrite?: number };
 	stopReason?: string;
 	errorMessage?: string;
 };

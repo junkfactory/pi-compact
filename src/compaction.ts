@@ -63,7 +63,11 @@ export interface SummaryCardData {
 	prompt: "native" | "override";
 	/** Resolved thinking effort actually used; "off" when reasoning was omitted. */
 	thinking?: string;
-	usage?: { input: number; output: number };
+	/**
+	 * Token counts of the summarizer request. `cacheRead`/`cacheWrite` are absent
+	 * on cards created before this change.
+	 */
+	usage?: { input: number; output: number; cacheRead?: number; cacheWrite?: number };
 }
 
 /** Custom-entry type the transcript renderer picks up; see registerEntryRenderer. */
@@ -104,13 +108,41 @@ interface PendingBackground {
 	promise: Promise<void>;
 }
 
+/** Formats a token count with thousands separators. */
+function fmtTokens(n: number): string {
+	return n.toLocaleString("en-US");
+}
+
+/**
+ * Renders a card's token counts: the total prompt tokens, then the output, plus
+ * the cached share when the provider reported one. The total counts the cached
+ * tokens in, so a cache-reporting provider shows the real request size. Cache
+ * writes are billed at a premium, so when both cached counters are reported the
+ * suffix breaks them out. Returns undefined when the card carries no usage at
+ * all.
+ */
+export function formatCardTokens(usage: SummaryCardData["usage"]): string | undefined {
+	if (!usage) return undefined;
+	const cachedRead = usage.cacheRead ?? 0;
+	const cachedWrite = usage.cacheWrite ?? 0;
+	const cached = cachedRead + cachedWrite;
+	const total = usage.input + cached;
+	const suffix =
+		cachedRead > 0 && cachedWrite > 0
+			? `; ${fmtTokens(cached)} cached (${fmtTokens(cachedRead)} read / ${fmtTokens(cachedWrite)} written)`
+			: cached > 0
+				? `; ${fmtTokens(cached)} cached`
+				: "";
+	return `(${fmtTokens(total)} → ${fmtTokens(usage.output)} tokens${suffix})`;
+}
+
 /**
  * Completion-time confirmation that a summary came from the configured model.
  * The prefix distinguishes a background request's notice from the inline path's.
  */
 function summaryNotice(card: SummaryCardData, prefix = ""): string {
-	const tokens = card.usage ? ` (${card.usage.input} → ${card.usage.output} tokens)` : "";
-	return `pi-compact: ${prefix}summary via ${card.model}${tokens}`;
+	const tokens = formatCardTokens(card.usage);
+	return `pi-compact: ${prefix}summary via ${card.model}${tokens ? ` ${tokens}` : ""}`;
 }
 
 /**
@@ -308,7 +340,14 @@ export function registerCompactionHook(
 		};
 		if (response.usage) {
 			compaction.usage = response.usage;
-			card.usage = { input: response.usage.input, output: response.usage.output };
+			// A conditional spread keeps the card free of explicit-undefined keys
+			// when a provider (or test fake) reports no cached counters.
+			card.usage = {
+				input: response.usage.input,
+				output: response.usage.output,
+				...(response.usage.cacheRead !== undefined && { cacheRead: response.usage.cacheRead }),
+				...(response.usage.cacheWrite !== undefined && { cacheWrite: response.usage.cacheWrite }),
+			};
 		}
 
 		return { compaction, card };
