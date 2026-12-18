@@ -231,6 +231,7 @@ describe("resolveCurrentTokenSetting", () => {
 describe("buildThresholdItems", () => {
 	it("lists every preset then reset", () => {
 		const items = buildThresholdItems(undefined, 128000);
+		assert.deepEqual([...THRESHOLD_PRESETS], Array.from({ length: 15 }, (_, i) => 95 - 5 * i));
 		assert.deepEqual(
 			items.map((item) => item.value),
 			[...THRESHOLD_PRESETS].map(String).concat(RESET_ITEM),

@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.9.0]
+
+- The `/pi-compact threshold` picker now offers presets in 5% steps from `95` down to `25` (15 choices) instead of the four fixed presets `90`, `75`, `40`, `25`; all previous choices remain on the grid. Off-grid percentages (any integer 1–99 outside the grid) still get their own `(requested)` entry when passed as the argument, and `reset` behavior is unchanged.
+
 ## [0.8.0]
 
 - The `/pi-compact model` picker now shows each model's label next to its spec (e.g. `prov/mdl (preset · active)`), orders ranked models first, and demotes higher-ranked copies while typing so secondary copies rank after the primary in search results — matching pi's own `/model` ranking (pi 1.9.0 model metadata).

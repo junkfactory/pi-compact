@@ -1749,7 +1749,7 @@ describe("/pi-compact command", () => {
 	it("threshold previews the token value on enter without writing settings", async () => {
 		rmSync(AGENT_DIR, { recursive: true, force: true });
 		mkdirSync(AGENT_DIR, { recursive: true });
-		// Presets are 90, 75, 40, 25, reset: one down step selects 75%.
+		// Presets are 95…25 in 5% steps, then reset: one down step selects 90%.
 		const { run, state } = setupCommand(
 			{},
 			{ model: THRESHOLD_MODEL, customKeys: ["\x1b[B", "\r"] },
@@ -1762,7 +1762,7 @@ describe("/pi-compact command", () => {
 		assert.ok(
 			notifiedWith(
 				state,
-				/75% would set compaction\.modelOverrides\["prov\/mdl"\]\.reserveTokens = 32000 \(triggers at ~75% of 128000\) — Ctrl\+S to save/,
+				/90% would set compaction\.modelOverrides\["prov\/mdl"\]\.reserveTokens = 12800 \(triggers at ~90% of 128000\) — Ctrl\+S to save/,
 			),
 		);
 		assert.ok(!existsSync(SETTINGS_PATH), "preview writes nothing");
@@ -1774,13 +1774,13 @@ describe("/pi-compact command", () => {
 		const settings = { compaction: { modelOverrides: { "prov/mdl": { reserveTokens: 32000 } } } };
 		const { run, state } = setupCommand(
 			settings,
-			// Four presets, then the reset entry.
-			{ model: THRESHOLD_MODEL, customKeys: ["\x1b[B", "\x1b[B", "\x1b[B", "\x1b[B", "\r"] },
+			// reset is preselected by the argument.
+			{ model: THRESHOLD_MODEL, customKeys: ["\r"] },
 			MISSING_OVERRIDE,
 			AGENT_DIR,
 		);
 
-		await run("threshold");
+		await run("threshold reset");
 
 		assert.ok(
 			notifiedWith(
@@ -1804,7 +1804,7 @@ describe("/pi-compact command", () => {
 		await run("threshold");
 
 		assert.deepEqual(JSON.parse(readFileSync(SETTINGS_PATH, "utf-8")), {
-			compaction: { modelOverrides: { "prov/mdl": { reserveTokens: 32000 } } },
+			compaction: { modelOverrides: { "prov/mdl": { reserveTokens: 12800 } } },
 		});
 		assert.ok(
 			notifiedWith(
@@ -1812,7 +1812,7 @@ describe("/pi-compact command", () => {
 				/settings\.json; takes effect after \/reload or a new session/,
 			),
 		);
-		assert.ok(notifiedWith(state, /reserveTokens = 32000/));
+		assert.ok(notifiedWith(state, /reserveTokens = 12800/));
 	});
 
 	it("threshold ctrl+s on reset deletes the override", async () => {
@@ -1825,13 +1825,13 @@ describe("/pi-compact command", () => {
 		);
 		const { run, state } = setupCommand(
 			{ compaction: { modelOverrides: { "prov/mdl": { reserveTokens: 32000 } } } },
-			// Four presets, then the reset entry.
-			{ model: THRESHOLD_MODEL, customKeys: ["\x1b[B", "\x1b[B", "\x1b[B", "\x1b[B", "\x13"] },
+			// reset is preselected by the argument.
+			{ model: THRESHOLD_MODEL, customKeys: ["\x13"] },
 			MISSING_OVERRIDE,
 			AGENT_DIR,
 		);
 
-		await run("threshold");
+		await run("threshold reset");
 
 		assert.deepEqual(JSON.parse(readFileSync(SETTINGS_PATH, "utf-8")), {});
 		assert.ok(notifiedWith(state, /reset compaction\.modelOverrides\["prov\/mdl"\]/));
@@ -1859,14 +1859,14 @@ describe("/pi-compact command", () => {
 			AGENT_DIR,
 		);
 
-		await run("threshold 50");
+		await run("threshold 47");
 
-		// 50 is not a preset, so it must get its own item and be preselected.
-		assert.match(state.customCalls[0].render(100).join("\n"), /→ 50% \(requested\)/);
+		// 47 is not on the 5% grid, so it must get its own item and be preselected.
+		assert.match(state.customCalls[0].render(100).join("\n"), /→ 47% \(requested\)/);
 		assert.ok(
 			notifiedWith(
 				state,
-				/50% would set compaction\.modelOverrides\["prov\/mdl"\]\.reserveTokens = 64000/,
+				/47% would set compaction\.modelOverrides\["prov\/mdl"\]\.reserveTokens = 67840/,
 			),
 		);
 		assert.ok(!existsSync(SETTINGS_PATH), "preview writes nothing");
@@ -1884,7 +1884,7 @@ describe("/pi-compact command", () => {
 
 		await run("threshold 40");
 
-		// An immediate Enter must land on 40, not index 0 (the 90 preset).
+		// An immediate Enter must land on 40, not index 0 (the 95 preset).
 		assert.match(state.customCalls[0].render(100).join("\n"), /→ 40%/);
 		assert.ok(
 			notifiedWith(
@@ -1937,12 +1937,12 @@ describe("/pi-compact command", () => {
 		mkdirSync(AGENT_DIR, { recursive: true });
 		const { run, state } = setupCommand(
 			{},
-			{ model: THRESHOLD_MODEL, customKeys: ["\x1b[B", "\x1b[B", "\x1b[B", "\x1b[B", "\x13"] },
+			{ model: THRESHOLD_MODEL, customKeys: ["\x13"] },
 			MISSING_OVERRIDE,
 			AGENT_DIR,
 		);
 
-		await run("threshold");
+		await run("threshold reset");
 
 		assert.ok(
 			notifiedWith(
@@ -1958,12 +1958,12 @@ describe("/pi-compact command", () => {
 		rmSync(AGENT_DIR, { recursive: true, force: true });
 		const { run, state } = setupCommand(
 			{},
-			{ model: THRESHOLD_MODEL, customKeys: ["\x1b[B", "\x1b[B", "\x1b[B", "\x1b[B", "\r"] },
+			{ model: THRESHOLD_MODEL, customKeys: ["\r"] },
 			MISSING_OVERRIDE,
 			AGENT_DIR,
 		);
 
-		await run("threshold");
+		await run("threshold reset");
 
 		assert.ok(
 		notifiedWith(state, /nothing to reset — compaction\.modelOverrides\["prov\/mdl"\]\.reserveTokens was not set/),
@@ -1976,12 +1976,12 @@ describe("/pi-compact command", () => {
 		mkdirSync(AGENT_DIR, { recursive: true });
 		const { run, state } = setupCommand(
 			{ compaction: { modelOverrides: { "prov/mdl": { reserveTokens: 12800 } } } },
-			{ model: THRESHOLD_MODEL, customKeys: ["\x1b[B", "\x1b[B", "\x1b[B", "\x1b[B", "\r"] },
+			{ model: THRESHOLD_MODEL, customKeys: ["\r"] },
 			MISSING_OVERRIDE,
 			AGENT_DIR,
 		);
 
-		await run("threshold");
+		await run("threshold reset");
 
 		assert.ok(
 			notifiedWith(state, /reset would delete compaction\.modelOverrides\["prov\/mdl"\]\.reserveTokens/),
@@ -2024,16 +2024,16 @@ describe("/pi-compact command", () => {
 			AGENT_DIR,
 		);
 
-		await run("threshold 50");
+		await run("threshold 47");
 
 		assert.ok(
 			notifiedWith(
 				state,
-				/compaction\.modelOverrides\["prov\/mdl"\]\.reserveTokens = 64000 — saved to .*settings\.json; takes effect after \/reload or a new session/,
+				/compaction\.modelOverrides\["prov\/mdl"\]\.reserveTokens = 67840 — saved to .*settings\.json; takes effect after \/reload or a new session/,
 			),
 		);
 		assert.deepEqual(JSON.parse(readFileSync(SETTINGS_PATH, "utf-8")), {
-			compaction: { modelOverrides: { "prov/mdl": { reserveTokens: 64000 } } },
+			compaction: { modelOverrides: { "prov/mdl": { reserveTokens: 67840 } } },
 		});
 	});
 

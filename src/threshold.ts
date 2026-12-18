@@ -7,7 +7,7 @@ import type { SelectItem } from "@earendil-works/pi-tui";
  */
 
 /** Preset trigger points, as percentages of the context window. */
-export const THRESHOLD_PRESETS = [90, 75, 40, 25] as const;
+export const THRESHOLD_PRESETS: readonly number[] = Array.from({ length: 15 }, (_, i) => 95 - 5 * i);
 
 /** Picker value meaning "delete the model's override"; exact-match only. */
 export const RESET_ITEM = "reset";
