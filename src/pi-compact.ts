@@ -51,7 +51,12 @@ function pickerModelEntries(ctx: { scopedModels: readonly { model: PickerModel }
 	const byValue = new Map<string, PickerEntry>();
 	for (const model of models) {
 		const value = `${model.provider}/${model.id}`;
-		if (!byValue.has(value)) byValue.set(value, { value, label: value, modelLabel: model.label, rank: model.rank });
+		const current = byValue.get(value);
+		const rank = model.rank ?? Number.MAX_SAFE_INTEGER;
+		const currentRank = current?.rank ?? Number.MAX_SAFE_INTEGER;
+		if (current === undefined || rank < currentRank) {
+			byValue.set(value, { value, label: value, modelLabel: model.label, rank: model.rank });
+		}
 	}
 	return [...byValue.values()];
 }

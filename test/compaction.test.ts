@@ -1236,6 +1236,26 @@ describe("/pi-compact command", () => {
 		assert.equal(state.streamCalls.length, 0);
 	});
 
+	it("prefers the lowest-rank label among equal-id models", async () => {
+		const { pi, commands } = fakePi({ settings: {} });
+		defaultExtension(pi, { promptOverridePath: MISSING_OVERRIDE });
+		const run = commandHandler(commands, "pi-compact");
+		const { ctx, state } = fakeCtx({
+			model: { reasoning: false },
+			scopedModels: [
+				{ model: { provider: "prov", id: "mdl", label: "hf cache", rank: 2 } },
+				{ model: { provider: "prov", id: "mdl", label: "preset", rank: 0 } },
+			],
+			customKeys: ["\r"],
+		});
+
+		await run("model", ctx as unknown as ExtensionCommandContext);
+
+		const rendered = state.customCalls[0].render(100).join("\n");
+		assert.match(rendered, /prov\/mdl \(preset\)/);
+		assert.doesNotMatch(rendered, /hf cache/);
+	});
+
 	it("disables interception for the session on \"off\"", async () => {
 		const { run, handler, ctx, state } = setupCommand(CONFIGURED);
 

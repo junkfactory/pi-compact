@@ -45,7 +45,7 @@ export type FakeCtxOptions = {
 	find?: (provider: string, modelId: string) => unknown;
 	complete?: FakeComplete;
 	/** Models surfaced by the command picker (maps to `ctx.scopedModels`). */
-	scopedModels?: Array<{ model: { provider: string; id: string } }>;
+	scopedModels?: Array<{ model: { provider: string; id: string; label?: string; rank?: number } }>;
 	/** Models returned by `modelRegistry.getAvailable()` when `scopedModels` is empty. */
 	available?: Array<{ provider: string; id: string }>;
 	/** `ui.editor` behavior; default returns undefined (cancelled). */
