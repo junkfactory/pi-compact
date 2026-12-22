@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.9.1]
+
+- Prefer the lowest-ranked model among equal-id picker entries
+
+
 ## [0.9.0]
 
 - The `/pi-compact threshold` picker now offers presets in 5% steps from `95` down to `25` (15 choices) instead of the four fixed presets `90`, `75`, `40`, `25`; all previous choices remain on the grid. Off-grid percentages (any integer 1–99 outside the grid) still get their own `(requested)` entry when passed as the argument, and `reset` behavior is unchanged.
